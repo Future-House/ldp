@@ -1775,7 +1775,9 @@ class LiteLLMModel(LLMModel):
         primary = cast("LLMConfig", self.llm_config).models[0]
 
         async def _acompletion(**kw: Any) -> Any:
-            return await litellm.acompletion(**primary.to_litellm_kwargs(), **kw)
+            return await litellm.acompletion(
+                **_without_default_n({**primary.to_litellm_kwargs(), **kw})
+            )
 
         tool_selector = ToolSelector(
             model_name=self.name, acompletion=track_costs(_acompletion)
