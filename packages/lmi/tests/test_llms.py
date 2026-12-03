@@ -31,6 +31,7 @@ from lmi.llms import (
     _extract_previous_response_id,
     _modify_call_kwargs,
     _parse_responses_output,
+    _without_default_n,
     estimate_message_tokens,
     validate_json_completion,
 )
@@ -1714,6 +1715,23 @@ class TestResponsesAPIIntegration:
 
         assert len(results) == 1
         assert results[0].response_id is None
+
+
+class TestWithoutDefaultN:
+    """`_without_default_n` drops `n=1`, which some models reject outright."""
+
+    def test_drops_n_of_one(self) -> None:
+        call_kwargs = {"model": "openai/gpt-6.2-sol", "n": 1}
+        assert _without_default_n(call_kwargs) == {"model": "openai/gpt-6.2-sol"}
+        assert call_kwargs == {"model": "openai/gpt-6.2-sol", "n": 1}
+
+    def test_keeps_n_above_one(self) -> None:
+        call_kwargs = {"model": "openai/gpt-4o", "n": 3}
+        assert _without_default_n(call_kwargs) == call_kwargs
+
+    def test_without_n_is_noop(self) -> None:
+        call_kwargs = {"model": "openai/gpt-4o"}
+        assert _without_default_n(call_kwargs) == call_kwargs
 
 
 class TestModifyCallKwargs:
