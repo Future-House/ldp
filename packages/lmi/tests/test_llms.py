@@ -3,6 +3,7 @@ import pathlib
 import pickle
 import re
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -31,6 +32,7 @@ from lmi.llms import (
     _extract_previous_response_id,
     _modify_call_kwargs,
     _parse_responses_output,
+    _without_default_n,
     estimate_message_tokens,
     validate_json_completion,
 )
@@ -906,6 +908,27 @@ class TestTooling:
         assert result.finish_reason == "stop"
 
     @pytest.mark.asyncio
+    async def test_select_tool_omits_default_n(self) -> None:
+        def ping() -> str:
+            """Check connectivity."""
+            return "pong"
+
+        model = LiteLLMModel(name=CommonLLMNames.OPENAI_TEST.value, config={"n": 1})
+        tool = Tool.from_function(ping)
+        tool_call = ToolCall.from_tool(tool)
+        complete = partial(
+            litellm.acompletion, mock_tool_calls=[tool_call.model_dump()]
+        )
+        with patch("litellm.acompletion", wraps=complete) as completion:
+            result = await model.select_tool([Message(content="Ping")], [tool])
+
+        assert result.tool_calls == [tool_call]
+        (call,) = completion.await_args_list
+        assert not call.args
+        assert call.kwargs["model"] == model.name
+        assert "n" not in call.kwargs
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("tools", "model_name"),
         [
@@ -1714,6 +1737,23 @@ class TestResponsesAPIIntegration:
 
         assert len(results) == 1
         assert results[0].response_id is None
+
+
+class TestWithoutDefaultN:
+    """`_without_default_n` drops `n=1`, which some models reject outright."""
+
+    def test_drops_n_of_one(self) -> None:
+        call_kwargs = {"model": "openai/gpt-6.2-sol", "n": 1}
+        assert _without_default_n(call_kwargs) == {"model": "openai/gpt-6.2-sol"}
+        assert call_kwargs == {"model": "openai/gpt-6.2-sol", "n": 1}
+
+    def test_keeps_n_above_one(self) -> None:
+        call_kwargs = {"model": "openai/gpt-4o", "n": 3}
+        assert _without_default_n(call_kwargs) == call_kwargs
+
+    def test_without_n_is_noop(self) -> None:
+        call_kwargs = {"model": "openai/gpt-4o"}
+        assert _without_default_n(call_kwargs) == call_kwargs
 
 
 class TestModifyCallKwargs:
