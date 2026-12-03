@@ -1774,9 +1774,9 @@ class LiteLLMModel(LLMModel):
         """Shim to aviary.core.ToolSelector that supports tool schemae."""
         primary = cast("LLMConfig", self.llm_config).models[0]
 
-        async def _acompletion(**kw: Any) -> Any:
+        async def _acompletion(_model_name: str, /, **kw: Any) -> Any:
             return await litellm.acompletion(
-                **_without_default_n(primary.to_litellm_kwargs() | kw)
+                **_without_default_n(dict(**primary.to_litellm_kwargs(), **kw))  # noqa: FURB173
             )
 
         tool_selector = ToolSelector(

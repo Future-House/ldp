@@ -3,6 +3,7 @@ import pathlib
 import pickle
 import re
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -905,6 +906,27 @@ class TestTooling:
         assert result.messages[0].content
         assert "16" in result.messages[0].content
         assert result.finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_select_tool_omits_default_n(self) -> None:
+        def ping() -> str:
+            """Check connectivity."""
+            return "pong"
+
+        model = LiteLLMModel(name=CommonLLMNames.OPENAI_TEST.value, config={"n": 1})
+        tool = Tool.from_function(ping)
+        tool_call = ToolCall.from_tool(tool)
+        complete = partial(
+            litellm.acompletion, mock_tool_calls=[tool_call.model_dump()]
+        )
+        with patch("litellm.acompletion", wraps=complete) as completion:
+            result = await model.select_tool([Message(content="Ping")], [tool])
+
+        assert result.tool_calls == [tool_call]
+        (call,) = completion.await_args_list
+        assert not call.args
+        assert call.kwargs["model"] == model.name
+        assert "n" not in call.kwargs
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
