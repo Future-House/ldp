@@ -999,6 +999,18 @@ def _without_tool_only_kwargs(call_kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _without_default_n(call_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return `call_kwargs` minus `n` when it asks for the default single completion.
+
+    Chat Completions already returns one choice when `n` is omitted, and some
+    models (e.g. OpenAI's gpt-6.2 family) reject any `n`, even `n=1`.
+    Returns a new dict rather than mutating the input.
+    """
+    if call_kwargs.get("n") != 1:
+        return call_kwargs
+    return {k: v for k, v in call_kwargs.items() if k != "n"}
+
+
 def _modify_call_kwargs(call_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Reshape params into a provider's request body before dispatch.
 
@@ -1351,7 +1363,7 @@ class LiteLLMModel(LLMModel):
             )
 
         call_kwargs = {**spec.to_litellm_kwargs(), **kwargs, "messages": prompts}
-        call_kwargs = _without_tool_only_kwargs(call_kwargs)
+        call_kwargs = _without_default_n(_without_tool_only_kwargs(call_kwargs))
         call_kwargs = _modify_call_kwargs(call_kwargs)
         try:
             completions = await track_costs(litellm.acompletion)(**call_kwargs)
@@ -1492,7 +1504,7 @@ class LiteLLMModel(LLMModel):
             "stream": True,
             "stream_options": stream_options,
         }
-        call_kwargs = _without_tool_only_kwargs(call_kwargs)
+        call_kwargs = _without_default_n(_without_tool_only_kwargs(call_kwargs))
         call_kwargs = _modify_call_kwargs(call_kwargs)
         try:
             stream_completions = await track_costs_iter(litellm.acompletion)(
@@ -1748,8 +1760,10 @@ class LiteLLMModel(LLMModel):
         """Shim to aviary.core.ToolSelector that supports tool schemae."""
         primary = cast("LLMConfig", self.llm_config).models[0]
 
-        async def _acompletion(**kw: Any) -> Any:
-            return await litellm.acompletion(**primary.to_litellm_kwargs(), **kw)
+        async def _acompletion(_model_name: str, /, **kw: Any) -> Any:
+            return await litellm.acompletion(
+                **_without_default_n(dict(**primary.to_litellm_kwargs(), **kw))  # noqa: FURB173
+            )
 
         tool_selector = ToolSelector(
             model_name=self.name, acompletion=track_costs(_acompletion)

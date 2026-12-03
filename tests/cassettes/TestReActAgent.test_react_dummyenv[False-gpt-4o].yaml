@@ -8,7 +8,7 @@ interactions:
         of the action\n... (this Thought/Action/Observation can repeat N times)\n\nExample:\n\nThought:
         I need to use the get_weather tool\nAction: get_weather(\"New York\", 7)\nObservation:
         The 7 day forecast for New York is [...]"}, {"role": "user", "content": "Write
-        a 5 word story via print_story"}], "model": "gpt-4o", "n": 1, "stop": ["Observation:",
+        a 5 word story via print_story"}], "model": "gpt-4o", "stop": ["Observation:",
         "Action:"], "temperature": 0.1, "tool_choice": "none", "tools": [{"type": "function",
         "function": {"name": "print_story", "description": "Print a story.", "parameters":
         {"type": "object", "properties": {"story": {"description": "Story to print.",
@@ -134,7 +134,7 @@ interactions:
         The 7 day forecast for New York is [...]"}, {"role": "user", "content": "Write
         a 5 word story via print_story"}, {"role": "assistant", "content": "Thought:
         I will use the print_story function to create a 5-word story.\n"}, {"role":
-        "user", "content": "Continue..."}], "model": "gpt-4o", "n": 1, "stop": ["Observation:",
+        "user", "content": "Continue..."}], "model": "gpt-4o", "stop": ["Observation:",
         "Action:"], "temperature": 0.1, "tool_choice": "required", "tools": [{"type":
         "function", "function": {"name": "print_story", "description": "Print a story.",
         "parameters": {"type": "object", "properties": {"story": {"description": "Story
