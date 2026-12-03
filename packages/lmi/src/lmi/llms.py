@@ -1776,7 +1776,7 @@ class LiteLLMModel(LLMModel):
 
         async def _acompletion(**kw: Any) -> Any:
             return await litellm.acompletion(
-                **_without_default_n({**primary.to_litellm_kwargs(), **kw})
+                **_without_default_n(primary.to_litellm_kwargs() | kw)
             )
 
         tool_selector = ToolSelector(
