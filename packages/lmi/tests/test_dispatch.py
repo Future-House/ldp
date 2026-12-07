@@ -340,7 +340,9 @@ class TestCallEndToEnd:
                 [Message(content="Ping")], tools=[Tool.from_function(ping)]
             )
 
-        assert isinstance(results[0].messages[0], ToolRequestMessage)
+        (result,) = results
+        assert result.messages
+        assert isinstance(result.messages[0], ToolRequestMessage)
         assert [
             (call.kwargs["model"], call.kwargs["tool_choice"])
             for call in provider.await_args_list
@@ -377,6 +379,7 @@ class TestCallEndToEnd:
             monkeypatch.setitem(metadata, "supports_forced_tool_use", supports_forced)
 
         text = "I'll check." if returns_call else "pong"
+        response: ResponsesAPIResponse | ModelResponse
         if responses_api:
             message = ResponseOutputMessage(
                 type="message",
@@ -426,6 +429,7 @@ class TestCallEndToEnd:
             (result,) = await request
             assert result.text == "pong"
         provider.assert_awaited_once()
+        assert provider.await_args is not None
         assert provider.await_args.kwargs["tool_choice"] == expected_choice
 
     @pytest.mark.asyncio
