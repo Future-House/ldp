@@ -22,7 +22,11 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from lmi.exceptions import ModelRefusalError, ResponseValidationError
+from lmi.exceptions import (
+    MissingToolCallError,
+    ModelRefusalError,
+    ResponseValidationError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +77,7 @@ _FALLBACKABLE: tuple[type[BaseException], ...] = (
     litellm.ContextWindowExceededError,
     litellm.ContentPolicyViolationError,
     ModelRefusalError,
+    MissingToolCallError,
 )
 
 
