@@ -20,6 +20,8 @@ class TestModelSpec:
         monkeypatch.setattr(litellm, "api_base", None)
         monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
         monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
+        monkeypatch.setattr(litellm, "use_litellm_proxy", False)
         spec = ModelSpec(name="gpt-4o-mini", responses_api=responses_api)
         assert spec.is_first_party_openai()
         assert not ModelSpec(
@@ -67,12 +69,35 @@ class TestModelSpec:
     @pytest.mark.parametrize(
         ("name", "responses_api", "extras", "expected_url"),
         [
-            ("gpt-4o-mini", False, {}, "https://api.openai.com/v1/chat/completions"),
             (
                 "gpt-4o-mini",
                 False,
-                {"base_url": "https://proxy.example/v1"},
+                {"api_base": "https://api.openai.com/v1"},
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "gpt-4o-mini",
+                False,
+                {"use_litellm_proxy": True},
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "gpt-4o-mini",
+                False,
+                {
+                    "api_base": "https://api.openai.com/v1",
+                    "base_url": "https://proxy.example/v1",
+                },
                 "https://proxy.example/v1/chat/completions",
+            ),
+            (
+                "gpt-4o-mini",
+                True,
+                {
+                    "api_base": "https://api.openai.com/v1",
+                    "base_url": "https://proxy.example/v1",
+                },
+                "https://api.openai.com/v1/responses",
             ),
             (
                 "gpt-4o-mini",
@@ -83,7 +108,22 @@ class TestModelSpec:
             (
                 "gpt-4o-mini",
                 True,
-                {"use_chat_completions_api": True},
+                {"use_litellm_proxy": True},
+                "https://proxy.example/v1/responses",
+            ),
+            (
+                "gpt-4o-mini",
+                True,
+                {"api_base": "https://api.openai.com/v1"},
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "gpt-4o-mini",
+                True,
+                {
+                    "use_chat_completions_api": True,
+                    "api_base": "https://api.openai.com/v1",
+                },
                 "https://api.openai.com/v1/chat/completions",
             ),
             (
@@ -91,6 +131,7 @@ class TestModelSpec:
                 True,
                 {
                     "use_chat_completions_api": True,
+                    "api_base": "https://api.openai.com/v1",
                     "base_url": "https://proxy.example/v1",
                 },
                 "https://proxy.example/v1/chat/completions",
@@ -98,10 +139,13 @@ class TestModelSpec:
             (
                 "openai/chat_completions/gpt-4o-mini",
                 True,
-                {"base_url": "https://proxy.example/v1"},
+                {
+                    "api_base": "https://api.openai.com/v1",
+                    "base_url": "https://proxy.example/v1",
+                },
                 "https://proxy.example/v1/chat/completions",
             ),
-            ("deployment", False, {}, None),
+            ("deployment", False, {"api_base": "https://api.openai.com/v1"}, None),
         ],
     )
     async def test_first_party_openai_matches_request(
@@ -112,10 +156,15 @@ class TestModelSpec:
         expected_url: str | None,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(litellm, "api_base", None)
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
+        monkeypatch.setattr(litellm, "use_litellm_proxy", False)
+        monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://proxy.example/v1")
         spec = ModelSpec.from_name(
             name,
             responses_api=responses_api,
-            api_base="https://api.openai.com/v1",
             api_key="test",  # pragma: allowlist secret
             **extras,
         )
@@ -227,7 +276,11 @@ class TestModelSpec:
         assert spec.extra_params["safety_settings"] == DEFAULT_VERTEX_SAFETY_SETTINGS
         assert "temperature" not in spec.extra_params
 
-    def test_from_name_rejects_logprobs_for_unsupported_provider(self) -> None:
+    def test_from_name_rejects_logprobs_for_unsupported_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
+        monkeypatch.setattr(litellm, "use_litellm_proxy", False)
         # Anthropic doesn't support logprobs/top_logprobs per litellm.
         with pytest.raises(ValueError, match="does not support"):
             ModelSpec.from_name("claude-3-5-sonnet-20241022", logprobs=True)
@@ -244,7 +297,11 @@ class TestModelSpec:
         spec = ModelSpec.from_name("gemini/gemini-1.5-pro", logprobs=True)
         assert spec.extra_params["logprobs"] is True
 
-    def test_direct_construction_rejects_unsupported_params(self) -> None:
+    def test_direct_construction_rejects_unsupported_params(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
+        monkeypatch.setattr(litellm, "use_litellm_proxy", False)
         # The gate is a model_validator, so it fires on direct construction too,
         # not just via from_name.
         with pytest.raises(ValueError, match="does not support"):
