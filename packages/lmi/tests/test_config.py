@@ -116,7 +116,7 @@ class TestModelSpec:
             name,
             responses_api=responses_api,
             api_base="https://api.openai.com/v1",
-            api_key="test",
+            api_key="test",  # pragma: allowlist secret
             **extras,
         )
         monkeypatch.setattr(
