@@ -85,6 +85,7 @@ from lmi.cost_tracker import _requested_model_ctx, track_costs, track_costs_iter
 from lmi.exceptions import (
     AllModelsExhaustedError,
     JSONSchemaValidationError,
+    MissingToolCallError,
     ModelRefusalError,
     ResponseValidationError,
 )
@@ -983,6 +984,44 @@ class PassThroughRouter:  # TODO: add rate_limited
         return await litellm.aresponses(*args, **(self._default_kwargs | kwargs))
 
 
+def _adapt_required_tool_choice(call_kwargs: dict[str, Any]) -> bool:
+    """Use automatic choice when model metadata explicitly rules out forced calls."""
+    if (
+        not call_kwargs.get("tools")
+        or call_kwargs.get("tool_choice") != LLMModel.TOOL_CHOICE_REQUIRED
+    ):
+        return False
+    name = call_kwargs["model"]
+    metadata = litellm.model_cost.get(name)
+    if metadata is None:
+        try:
+            info = litellm.utils.get_model_info_helper(
+                name,
+                custom_llm_provider=call_kwargs.get("custom_llm_provider"),
+                catalog_only=True,
+            )
+        except Exception:  # LiteLLM raises for models absent from its catalog.
+            return False
+        metadata = litellm.model_cost.get(info["key"])
+    if metadata is not None and metadata.get("supports_forced_tool_use") is False:
+        call_kwargs["tool_choice"] = LLMModel.MODEL_CHOOSES_TOOL
+        return True
+    return False
+
+
+def _require_tool_calls(results: list[LLMResult], model: str) -> None:
+    if not results or not all(
+        any(
+            isinstance(message, ToolRequestMessage) and message.tool_calls
+            for message in result.messages or []
+        )
+        for result in results
+    ):
+        raise MissingToolCallError(
+            f"{model} returned no tool call when one was required."
+        )
+
+
 def _without_tool_only_kwargs(call_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Return `call_kwargs` minus kwargs only valid alongside `tools`.
 
@@ -1328,7 +1367,7 @@ class LiteLLMModel(LLMModel):
     # the order should be first request and then rate(token)
     @request_limited
     @rate_limited
-    async def acompletion(  # noqa: C901
+    async def acompletion(  # noqa: C901, PLR0915
         self, messages: list[Message], *, spec: ModelSpec | None = None, **kwargs
     ) -> list[LLMResult]:
         if spec is None:
@@ -1366,6 +1405,7 @@ class LiteLLMModel(LLMModel):
         call_kwargs = {**spec.to_litellm_kwargs(), **kwargs, "messages": prompts}
         call_kwargs = _without_default_n(_without_tool_only_kwargs(call_kwargs))
         call_kwargs = _modify_call_kwargs(call_kwargs)
+        adapted_tool_choice = _adapt_required_tool_choice(call_kwargs)
         try:
             completions = await track_costs(litellm.acompletion)(**call_kwargs)
         except Exception:
@@ -1455,6 +1495,8 @@ class LiteLLMModel(LLMModel):
                     finish_reason=choice.finish_reason,
                 )
             )
+        if adapted_tool_choice:
+            _require_tool_calls(results, used_model)
         await self._maybe_validate(results)
         return results
 
@@ -1615,6 +1657,7 @@ class LiteLLMModel(LLMModel):
             call_kwargs["previous_response_id"] = previous_response_id
         call_kwargs = _modify_call_kwargs(call_kwargs)
 
+        adapted_tool_choice = _adapt_required_tool_choice(call_kwargs)
         try:
             response = await track_costs(
                 cast(
@@ -1642,7 +1685,7 @@ class LiteLLMModel(LLMModel):
         for msg in output_messages:
             msg.info = {**(msg.info or {}), "response_id": response.id}
 
-        return [
+        results = [
             LLMResult(
                 model=used_model,
                 text=text_content,
@@ -1657,6 +1700,10 @@ class LiteLLMModel(LLMModel):
                 response_id=response.id,
             )
         ]
+
+        if adapted_tool_choice:
+            _require_tool_calls(results, used_model)
+        return results
 
     def _build_result_from_response(
         self,

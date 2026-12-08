@@ -14,13 +14,29 @@ from unittest.mock import AsyncMock, patch
 
 import litellm
 import pytest
-from aviary.core import Message
-from litellm.types.utils import Choices, ModelResponse, Usage
+from aviary.core import Message, Tool, ToolRequestMessage
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
+    Choices,
+    Function,
+    ModelResponse,
+    Usage,
+)
 from litellm.types.utils import Message as LiteLLMMessage
+from openai.types.responses import (
+    ResponseFunctionToolCall,
+    ResponseOutputMessage,
+    ResponseOutputText,
+)
 
 from lmi.config import LLMConfig, ModelSpec
-from lmi.exceptions import AllModelsExhaustedError, ModelRefusalError
-from lmi.llms import LiteLLMModel, _commit_stream
+from lmi.exceptions import (
+    AllModelsExhaustedError,
+    MissingToolCallError,
+    ModelRefusalError,
+)
+from lmi.llms import LiteLLMModel, _adapt_required_tool_choice, _commit_stream
 from lmi.types import LLMResult
 
 
@@ -252,8 +268,169 @@ def _fake_chat_response(
     )
 
 
+def ping() -> str:
+    """Return pong."""
+    return "pong"
+
+
+def _fake_ping_response(model: str, text: str | None = None) -> ModelResponse:
+    call = ChatCompletionMessageToolCall(
+        id="call_1", type="function", function=Function(name="ping", arguments="{}")
+    )
+    return ModelResponse(
+        model=model,
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                message=LiteLLMMessage(content=text, tool_calls=[call]),
+            )
+        ],
+        usage=Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8),
+    )
+
+
+@pytest.mark.parametrize("prefix", ["bedrock", "bedrock/converse"])
+def test_required_tool_choice_resolves_bedrock(
+    prefix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "us.anthropic.claude-opus-5-5"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        name,
+        {**litellm.model_cost[name], "supports_forced_tool_use": False},
+    )
+    kwargs = {"model": f"{prefix}/{name}", "tools": ["tool"], "tool_choice": "required"}
+
+    assert _adapt_required_tool_choice(kwargs)
+    assert kwargs["tool_choice"] == "auto"
+
+
+@pytest.mark.parametrize("provider", ["hosted_vllm", "ollama", "ollama_chat"])
+def test_required_tool_choice_preserves_unknown_model(provider: str) -> None:
+    kwargs = {
+        "model": f"{provider}/unmapped-test-model",
+        "tools": ["tool"],
+        "tool_choice": "required",
+    }
+
+    with patch.object(litellm.module_level_client, "post") as request:
+        assert not _adapt_required_tool_choice(kwargs)
+    request.assert_not_called()
+    assert kwargs["tool_choice"] == "required"
+
+
 class TestCallEndToEnd:
     """Drive LiteLLMModel.call() with a mocked litellm.acompletion."""
+
+    @pytest.mark.asyncio
+    async def test_required_tool_call_falls_back_after_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(
+            litellm.model_cost[PRIMARY], "supports_forced_tool_use", value=False
+        )
+        model = _model()
+        with patch(
+            "litellm.acompletion",
+            AsyncMock(
+                side_effect=[_fake_chat_response(), _fake_ping_response(FALLBACK)]
+            ),
+        ) as provider:
+            results = await model.call(
+                [Message(content="Ping")], tools=[Tool.from_function(ping)]
+            )
+
+        (result,) = results
+        assert result.messages
+        assert isinstance(result.messages[0], ToolRequestMessage)
+        assert [
+            (call.kwargs["model"], call.kwargs["tool_choice"])
+            for call in provider.await_args_list
+        ] == [(PRIMARY, "auto"), (FALLBACK, "required")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("responses_api", [False, True])
+    @pytest.mark.parametrize(
+        ("supports_forced", "returns_call", "expected_choice"),
+        [
+            (False, True, "auto"),
+            (False, False, "auto"),
+            (True, True, "required"),
+            (True, False, "required"),
+            (None, True, "required"),
+            (None, False, "required"),
+        ],
+    )
+    async def test_required_tool_choice(
+        self,
+        responses_api: bool,
+        supports_forced: bool | None,
+        returns_call: bool,
+        expected_choice: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        model = _model(
+            LLMConfig(models=[ModelSpec(name=PRIMARY, responses_api=responses_api)])
+        )
+        metadata = litellm.model_cost[PRIMARY]
+        if supports_forced is None:
+            monkeypatch.delitem(metadata, "supports_forced_tool_use", raising=False)
+        else:
+            monkeypatch.setitem(metadata, "supports_forced_tool_use", supports_forced)
+
+        text = "I'll check." if returns_call else "pong"
+        response: ResponsesAPIResponse | ModelResponse
+        if responses_api:
+            message = ResponseOutputMessage(
+                type="message",
+                id="msg_1",
+                role="assistant",
+                status="completed",
+                content=[
+                    ResponseOutputText(type="output_text", text=text, annotations=[])
+                ],
+            )
+            response = ResponsesAPIResponse(
+                id="resp_test", created_at=0, model=PRIMARY, output=[message]
+            )
+            if returns_call:
+                response.output.append(
+                    ResponseFunctionToolCall(
+                        type="function_call",
+                        call_id="call_1",
+                        name="ping",
+                        arguments="{}",
+                    )
+                )
+        else:
+            response = (
+                _fake_ping_response(PRIMARY, text=text)
+                if returns_call
+                else _fake_chat_response(text=text)
+            )
+        provider = AsyncMock(return_value=response)
+        monkeypatch.setattr(
+            litellm, "aresponses" if responses_api else "acompletion", provider
+        )
+        request = model.call(
+            [Message(content="Ping")], tools=[Tool.from_function(ping)]
+        )
+        if returns_call:
+            (result,) = await request
+            assert result.messages
+            assert isinstance(result.messages[0], ToolRequestMessage)
+            assert result.messages[0].content == text
+            assert result.messages[0].tool_calls[0].function.name == "ping"
+        elif supports_forced is False:
+            with pytest.raises(AllModelsExhaustedError) as exc_info:
+                await request
+            assert isinstance(exc_info.value.last_exc, MissingToolCallError)
+        else:
+            (result,) = await request
+            assert result.text == "pong"
+        provider.assert_awaited_once()
+        assert provider.await_args is not None
+        assert provider.await_args.kwargs["tool_choice"] == expected_choice
 
     @pytest.mark.asyncio
     async def test_retries_then_succeeds_on_primary(self) -> None:

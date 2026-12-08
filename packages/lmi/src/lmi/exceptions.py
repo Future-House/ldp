@@ -26,6 +26,10 @@ class ModelRefusalError(RuntimeError):
         self.response = response
 
 
+class MissingToolCallError(ValueError):
+    """Raised when a model using automatic tool choice omits a required call."""
+
+
 class ResponseValidationError(RuntimeError):
     """Raised when an `LLMConfig.response_validator` rejects an `LLMResult`.
 
