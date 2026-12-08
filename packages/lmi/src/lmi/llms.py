@@ -52,6 +52,11 @@ from aviary.core import (
 )
 from aviary.message import MalformedMessageError
 from litellm import completion_cost
+from litellm.llms.bedrock.common_utils import (
+    extract_model_name_from_bedrock_arn,
+    get_bedrock_base_model,
+    strip_bedrock_routing_prefix,
+)
 from litellm.types.llms.openai import (
     ErrorEvent,
     OutputTextDeltaEvent,
@@ -62,6 +67,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 from litellm.types.utils import Usage
+from litellm.utils import _check_provider_match  # noqa: PLC2701
 from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseOutputMessage,
@@ -1010,6 +1016,45 @@ class PassThroughRouter(litellm.Router):  # TODO: add rate_limited
         return await litellm.aresponses(*args, **(self._default_kwargs | kwargs))
 
 
+def _tool_choice_metadata(name: str, custom_provider: str | None) -> dict | None:
+    if custom_provider and not name.startswith(f"{custom_provider}/"):
+        name = f"{custom_provider}/{name}"
+    if (metadata := litellm.model_cost.get(name)) is not None:
+        return metadata
+    catalog_lookup = getattr(litellm.utils, "get_model_info_helper", None)
+    if catalog_lookup is not None:
+        try:
+            info = catalog_lookup(
+                name, custom_llm_provider=custom_provider, catalog_only=True
+            )
+        except Exception:  # LiteLLM raises for models absent from its catalog.
+            return None
+        return litellm.model_cost.get(info["key"])
+
+    # LiteLLM 1.84's model-info lookup can call the provider. Read the loaded catalog only.
+    provider, _, bare_name = name.partition("/")
+    candidates: tuple[str, ...] = (bare_name,)
+    if provider == "bedrock":
+        bare_name = strip_bedrock_routing_prefix(bare_name)
+        region, separator, model_id = bare_name.partition("/")
+        if (
+            separator
+            and region in litellm.AmazonBedrockGlobalConfig().get_all_regions()
+        ):
+            bare_name = model_id
+        if bare_name.startswith("arn:"):
+            bare_name = extract_model_name_from_bedrock_arn(bare_name)
+        candidates = (bare_name, get_bedrock_base_model(bare_name))
+    for key in candidates:
+        metadata = litellm.model_cost.get(key)
+        if metadata and (
+            metadata.get("litellm_provider") is None
+            or _check_provider_match(metadata, provider)
+        ):
+            return metadata
+    return None
+
+
 def _adapt_required_tool_choice(call_kwargs: dict[str, Any]) -> bool:
     """Use automatic choice when model metadata explicitly rules out forced calls."""
     if (
@@ -1017,18 +1062,9 @@ def _adapt_required_tool_choice(call_kwargs: dict[str, Any]) -> bool:
         or call_kwargs.get("tool_choice") != LLMModel.TOOL_CHOICE_REQUIRED
     ):
         return False
-    name = call_kwargs["model"]
-    metadata = litellm.model_cost.get(name)
-    if metadata is None:
-        try:
-            info = litellm.utils.get_model_info_helper(
-                name,
-                custom_llm_provider=call_kwargs.get("custom_llm_provider"),
-                catalog_only=True,
-            )
-        except Exception:  # LiteLLM raises for models absent from its catalog.
-            return False
-        metadata = litellm.model_cost.get(info["key"])
+    metadata = _tool_choice_metadata(
+        call_kwargs["model"], call_kwargs.get("custom_llm_provider")
+    )
     if metadata is not None and metadata.get("supports_forced_tool_use") is False:
         call_kwargs["tool_choice"] = LLMModel.MODEL_CHOOSES_TOOL
         return True

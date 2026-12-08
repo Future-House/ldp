@@ -8,7 +8,9 @@ network access. Unit-level tests exercise `_run_with_fallbacks` and
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -289,18 +291,139 @@ def _fake_ping_response(model: str, text: str | None = None) -> ModelResponse:
     )
 
 
-@pytest.mark.parametrize("prefix", ["bedrock", "bedrock/converse"])
-def test_required_tool_choice_resolves_bedrock(
-    prefix: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("prefix", "name", "provider"),
+    [
+        ("bedrock", "us.anthropic.claude-opus-5-5", "bedrock_converse"),
+        ("bedrock/converse", "us.anthropic.claude-opus-5-5", "bedrock_converse"),
+        ("bedrock/invoke", "us.anthropic.claude-opus-5-5", "bedrock_converse"),
+        ("bedrock/us-east-1", "us.anthropic.claude-opus-5-5", "bedrock_converse"),
+        ("anthropic", "claude-mythos-5-2", "anthropic"),
+        ("vertex_ai", "gemini-3.1-pro-preview", "vertex_ai-language-models"),
+    ],
+)
+def test_required_tool_choice_resolves_catalog_key(
+    prefix: str, name: str, provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    name = "us.anthropic.claude-opus-5-5"
+    model = f"{prefix}/{name}"
+    monkeypatch.setattr(litellm.utils, "_model_cost_lowercase_map", None)
+    monkeypatch.delitem(litellm.model_cost, model, raising=False)
     monkeypatch.setitem(
         litellm.model_cost,
         name,
-        {**litellm.model_cost[name], "supports_forced_tool_use": False},
+        {"litellm_provider": provider, "supports_forced_tool_use": False},
     )
-    kwargs = {"model": f"{prefix}/{name}", "tools": ["tool"], "tool_choice": "required"}
+    kwargs = {"model": model, "tools": ["tool"], "tool_choice": "required"}
 
+    assert _adapt_required_tool_choice(kwargs)
+    assert kwargs["tool_choice"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_provider", "catalog_key", "metadata", "expected_choice"),
+    [
+        (
+            "converse/us.anthropic.claude-opus-5-5",
+            "bedrock",
+            "us.anthropic.claude-opus-5-5",
+            {"litellm_provider": "bedrock_converse"},
+            "auto",
+        ),
+        (
+            "bedrock/us.anthropic.compat-model[1m]",
+            None,
+            "anthropic.compat-model",
+            {"litellm_provider": "bedrock_converse"},
+            "auto",
+        ),
+        (
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.compat-model",
+            None,
+            "us.anthropic.compat-model",
+            {"litellm_provider": "bedrock_converse"},
+            "auto",
+        ),
+        (
+            "litellm_proxy/compat-model",
+            None,
+            "compat-model",
+            {"litellm_provider": "anthropic"},
+            "auto",
+        ),
+        ("hosted_vllm/compat-model", None, "compat-model", {}, "auto"),
+        (
+            "vertex_ai/compat-model",
+            None,
+            "compat-model",
+            {"litellm_provider": None},
+            "auto",
+        ),
+        (
+            "compat-model",
+            "openai",
+            "compat-model",
+            {"litellm_provider": "anthropic"},
+            "required",
+        ),
+    ],
+)
+def test_required_tool_choice_uses_routed_provider(
+    model: str,
+    custom_provider: str | None,
+    catalog_key: str,
+    metadata: dict,
+    expected_choice: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.utils, "_model_cost_lowercase_map", None)
+    monkeypatch.setitem(
+        litellm.model_cost, catalog_key, metadata | {"supports_forced_tool_use": False}
+    )
+    kwargs = {
+        "model": model,
+        "custom_llm_provider": custom_provider,
+        "tools": ["tool"],
+        "tool_choice": "required",
+    }
+    _adapt_required_tool_choice(kwargs)
+    assert kwargs["tool_choice"] == expected_choice
+
+
+def test_required_tool_choice_with_bedrock_catalog_row(
+    stub_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = json.loads((stub_data_dir / "litellm_1.109.0_bedrock.json").read_text())
+    monkeypatch.setattr(litellm, "model_cost", catalog)
+    monkeypatch.setattr(litellm.utils, "_model_cost_lowercase_map", None)
+    kwargs = {
+        "model": "bedrock/converse/us.anthropic.claude-opus-5-5",
+        "tools": ["tool"],
+        "tool_choice": "required",
+    }
+
+    assert _adapt_required_tool_choice(kwargs)
+    assert kwargs["tool_choice"] == "auto"
+
+
+def test_required_tool_choice_prefers_provider_specific_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "compat-model",
+        {"litellm_provider": "anthropic", "supports_forced_tool_use": True},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/compat-model",
+        {"litellm_provider": "openai", "supports_forced_tool_use": False},
+    )
+    kwargs = {
+        "model": "compat-model",
+        "custom_llm_provider": "openai",
+        "tools": ["tool"],
+        "tool_choice": "required",
+    }
     assert _adapt_required_tool_choice(kwargs)
     assert kwargs["tool_choice"] == "auto"
 
