@@ -16,6 +16,9 @@ from typing import Any, Self
 
 import litellm
 from aviary.core import Message, ToolRequestMessage
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_authenticating_provider,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -54,6 +57,47 @@ _LITELLM_RETRY_KWARGS = frozenset({"num_retries", "max_retries"})
 # `tool_parser` is an LMI-level callable, not a litellm kwarg, so it must be
 # dropped from `extra_params` before dispatching alongside the retry kwargs above.
 _NON_LITELLM_EXTRA_PARAMS = _LITELLM_RETRY_KWARGS | frozenset({"tool_parser"})
+
+
+def _resolve_spec_route(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> tuple[str, str, str | None]:
+    # Resolving credentials for these providers can start an OAuth device flow.
+    provider = declared_authenticating_provider(model, custom_llm_provider)
+    if provider is not None:
+        return model, provider, api_base
+    name, provider, _, base = litellm.get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
+    )
+    return name, provider, base
+
+
+def _chat_openai_endpoint(
+    name: str, custom_provider: str | None, api_base: str | None, params: dict[str, Any]
+) -> str | None:
+    base_url = params.get("base_url")
+    if (
+        params.get("azure") is True
+        or params.get("deployment_id") is not None
+        or params.get("model_list") is not None
+        or params.get("fallbacks") is not None
+        or litellm.model_fallbacks
+    ):
+        return None
+    aliases = litellm.model_alias_map
+    if name in aliases:
+        # Async Chat resolves the original name before expanding an alias.
+        if custom_provider is None:
+            _resolve_spec_route(model=name, api_base=api_base or base_url)
+        name = aliases[name]
+    _, provider, api_base = _resolve_spec_route(
+        model=name,
+        custom_llm_provider=custom_provider,
+        api_base=base_url if base_url is not None else api_base,
+    )
+    return (
+        litellm.OpenAIGPTConfig.get_api_base(api_base) if provider == "openai" else None
+    )
 
 
 class ModelSpec(BaseModel):
@@ -184,6 +228,46 @@ class ModelSpec(BaseModel):
         if self.api_key is not None:
             out["api_key"] = self.api_key.get_secret_value()
         return out
+
+    def is_first_party_openai(self) -> bool:
+        """Return whether this spec can be identified as targeting the standard OpenAI endpoint."""
+        params = self.to_litellm_kwargs()
+        if params.get("client") is not None:
+            return False
+
+        name = params["model"]
+        api_base = params.get("api_base")
+        custom_provider = params.get("custom_llm_provider")
+        try:
+            if self.responses_api:
+                if params.get("use_litellm_proxy"):
+                    return False
+                bridge = params.get("use_chat_completions_api") or name.startswith(
+                    "openai/chat_completions/"
+                )
+                name, provider, api_base = _resolve_spec_route(
+                    model=name, custom_llm_provider=custom_provider, api_base=api_base
+                )
+                if provider != "openai":
+                    return False
+                if bridge:
+                    endpoint = _chat_openai_endpoint(
+                        name.removeprefix("chat_completions/"),
+                        provider,
+                        api_base,
+                        params,
+                    )
+                else:
+                    endpoint = litellm.OpenAIGPTConfig.get_api_base(api_base)
+            else:
+                endpoint = _chat_openai_endpoint(
+                    name, custom_provider, api_base, params
+                )
+        except litellm.BadRequestError:
+            return False
+        return (
+            endpoint is not None and endpoint.rstrip("/") == "https://api.openai.com/v1"
+        )
 
 
 class LLMConfig(BaseModel):
