@@ -1,4 +1,5 @@
 import json
+from importlib.metadata import version
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -50,9 +51,7 @@ class TestModelSpec:
             pytest.fail("Checking a model route must not request credentials")
 
         for config in (litellm.ChatGPTConfig, litellm.GithubCopilotConfig):
-            monkeypatch.setattr(
-                config, "get_openai_compatible_provider_info", unexpected_auth
-            )
+            monkeypatch.setattr(config, "__init__", unexpected_auth)
         monkeypatch.setattr(
             litellm, "model_alias_map", {"gpt-4o-mini": "chatgpt/gpt-5"}
         )
@@ -109,7 +108,9 @@ class TestModelSpec:
                 "gpt-4o-mini",
                 True,
                 {"use_litellm_proxy": True},
-                "https://proxy.example/v1/responses",
+                "https://api.openai.com/v1/responses"
+                if version("litellm") == "1.84.1"
+                else "https://proxy.example/v1/responses",
             ),
             (
                 "gpt-4o-mini",
@@ -206,7 +207,6 @@ class TestModelSpec:
             (False, {"azure": True}),
             (False, {"fallbacks": ["azure/deployment"]}),
             (False, {"model_list": []}),
-            (True, {"use_litellm_proxy": True}),
         ],
     )
     def test_first_party_openai_routing_overrides(

@@ -16,9 +16,10 @@ from typing import Any, Self
 
 import litellm
 from aviary.core import Message, ToolRequestMessage
-from litellm.litellm_core_utils.get_llm_provider_logic import (
-    declared_authenticating_provider,
+from litellm.responses.main import (
+    _resolve_model_provider_for_responses,  # noqa: PLC2701
 )
+from litellm.types.router import GenericLiteLLMParams
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -60,12 +61,21 @@ _NON_LITELLM_EXTRA_PARAMS = _LITELLM_RETRY_KWARGS | frozenset({"tool_parser"})
 
 
 def _resolve_spec_route(
-    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
-) -> tuple[str, str, str | None]:
+    model: str,
+    custom_llm_provider: str | None = None,
+    api_base: str | None = None,
+    *,
+    responses_params: GenericLiteLLMParams | None = None,
+) -> tuple[str, str | None, str | None]:
     # Resolving credentials for these providers can start an OAuth device flow.
-    provider = declared_authenticating_provider(model, custom_llm_provider)
-    if provider is not None:
-        return model, provider, api_base
+    declared = custom_llm_provider or (model.split("/", 1)[0] if "/" in model else None)
+    if declared in {"chatgpt", "github_copilot"}:
+        return model, declared, api_base
+    if responses_params is not None:
+        name, provider = _resolve_model_provider_for_responses(
+            model, custom_llm_provider, responses_params, {}
+        )
+        return name, provider, responses_params.api_base
     name, provider, _, base = litellm.get_llm_provider(
         model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
     )
@@ -240,13 +250,16 @@ class ModelSpec(BaseModel):
         custom_provider = params.get("custom_llm_provider")
         try:
             if self.responses_api:
-                if params.get("use_litellm_proxy"):
-                    return False
                 bridge = params.get("use_chat_completions_api") or name.startswith(
                     "openai/chat_completions/"
                 )
                 name, provider, api_base = _resolve_spec_route(
-                    model=name, custom_llm_provider=custom_provider, api_base=api_base
+                    model=name,
+                    custom_llm_provider=custom_provider,
+                    responses_params=GenericLiteLLMParams(
+                        api_base=api_base,
+                        use_litellm_proxy=params.get("use_litellm_proxy", False),
+                    ),
                 )
                 if provider != "openai":
                     return False
