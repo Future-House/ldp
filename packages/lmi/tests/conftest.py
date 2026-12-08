@@ -40,7 +40,7 @@ def _filter_vcr_request(request: vcr.request.Request) -> vcr.request.Request:
 
 
 @pytest.fixture(scope="session", name="vcr_config")
-def fixture_vcr_config() -> dict[str, Any]:
+def fixture_vcr_config(pytestconfig: pytest.Config) -> dict[str, Any]:
     return {
         "filter_headers": [
             CROSSREF_KEY_HEADER,
@@ -52,7 +52,11 @@ def fixture_vcr_config() -> dict[str, Any]:
         "filter_post_data_parameters": OAUTH_POST_DATA_FILTER,
         "before_record_request": _filter_vcr_request,
         "before_record_response": filter_vcr_response,
-        "record_mode": "once",
+        **(
+            {"record_mode": "once"}
+            if pytestconfig.getoption("--record-mode") is None
+            else {}
+        ),
         "allow_playback_repeats": True,
         "cassette_library_dir": str(CASSETTES_DIR),
         # "drop_unused_requests": True,  # Restore after https://github.com/kevin1024/vcrpy/issues/961
