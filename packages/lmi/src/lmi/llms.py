@@ -36,6 +36,7 @@ from enum import StrEnum
 from inspect import isasyncgenfunction, isawaitable, signature
 from typing import Any, ClassVar, ParamSpec, TypeAlias, cast, overload
 
+import httpx
 import litellm
 from aviary.core import (
     Message,
@@ -291,6 +292,32 @@ def _extract_previous_response_id(
         if rid is not None:
             return rid, messages[i + 1 :]
     return None, messages
+
+
+def _is_previous_response_not_found(exc: litellm.BadRequestError) -> bool:
+    if exc.code is not None:
+        return (
+            exc.response.status_code == httpx.codes.BAD_REQUEST
+            and exc.code == "previous_response_not_found"
+        )
+
+    # LiteLLM can wrap the provider's HTTP error with an empty response body.
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (litellm.BadRequestError, httpx.HTTPStatusError)):
+            response = cause.response
+            if response.status_code != httpx.codes.BAD_REQUEST:
+                return False
+            try:
+                body = response.json()
+            except (ValueError, httpx.ResponseNotRead):
+                pass
+            else:
+                match body:
+                    case {"error": {"code": code}}:
+                        return bool(code == "previous_response_not_found")
+        cause = cause.__cause__ or cause.__context__
+    return False
 
 
 # List of possible refusal flags in finish_reason
@@ -1301,16 +1328,36 @@ class LiteLLMModel(LLMModel):
             " (stream)" if streaming else "",
         )
         if spec.responses_api:
-            previous_response_id, messages = _extract_previous_response_id(messages)
-            tools = chat_kwargs.pop("tools", None)
-            if streaming:
-                gen = await self._aresponses_iter(
-                    messages, tools, previous_response_id, spec=spec, **chat_kwargs
-                )
-                return await _commit_stream(gen)
-            return await self._aresponses(
-                messages, tools, previous_response_id, spec=spec, **chat_kwargs
+            previous_response_id, delta = _extract_previous_response_id(messages)
+            configured_id = chat_kwargs.pop(
+                "previous_response_id", spec.extra_params.get("previous_response_id")
             )
+            tools = chat_kwargs.pop("tools", None)
+
+            async def send(
+                history: list[Message], response_id: str | None
+            ) -> list[LLMResult] | AsyncIterable[LLMResult]:
+                if streaming:
+                    gen = await self._aresponses_iter(
+                        history, tools, response_id, spec=spec, **chat_kwargs
+                    )
+                    return await _commit_stream(gen)
+                return await self._aresponses(
+                    history, tools, response_id, spec=spec, **chat_kwargs
+                )
+
+            if previous_response_id is None:
+                return await send(messages, configured_id)
+            try:
+                return await send(delta, previous_response_id)
+            except litellm.BadRequestError as exc:
+                if not _is_previous_response_not_found(exc):
+                    raise
+            logger.info(
+                "Retrying %s with full history after missing previous response.",
+                spec.name,
+            )
+            return await send(messages, None)
 
         # Chat Completions path: `tools` stays in chat_kwargs.
         if streaming:
@@ -1651,6 +1698,8 @@ class LiteLLMModel(LLMModel):
         }
         if previous_response_id is not None:
             call_kwargs["previous_response_id"] = previous_response_id
+        else:
+            call_kwargs.pop("previous_response_id", None)
         call_kwargs = _modify_call_kwargs(call_kwargs)
 
         adapted_tool_choice = _adapt_required_tool_choice(call_kwargs)
@@ -1749,6 +1798,8 @@ class LiteLLMModel(LLMModel):
         }
         if previous_response_id is not None:
             call_kwargs["previous_response_id"] = previous_response_id
+        else:
+            call_kwargs.pop("previous_response_id", None)
         call_kwargs = _modify_call_kwargs(call_kwargs)
 
         try:

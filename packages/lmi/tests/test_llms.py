@@ -7,6 +7,7 @@ from functools import partial
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import litellm
 import numpy as np
 import pytest
@@ -1608,16 +1609,141 @@ class TestResponsesAPIIntegration:
     """Tests for Responses API call-level behavior with real API calls (VCR-recorded)."""
 
     @staticmethod
-    def _responses_model() -> LiteLLMModel:
+    def _responses_model(**extra_params: Any) -> LiteLLMModel:
         from lmi.config import LLMConfig, ModelSpec
 
         name = CommonLLMNames.OPENAI_TEST.value
         return LiteLLMModel(
             name=name,
             llm_config=LLMConfig(
-                models=[ModelSpec.from_name(name, responses_api=True)]
+                models=[ModelSpec.from_name(name, responses_api=True, **extra_params)]
             ),
         )
+
+    @pytest.mark.parametrize(
+        "extra_params",
+        [{}, {"previous_response_id": "resp_configured"}],
+        ids=["history-only", "history-and-config"],
+    )
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.asyncio
+    async def test_recover_missing_previous_response(
+        self, streaming: bool, extra_params: dict[str, str]
+    ) -> None:
+        model = self._responses_model(**extra_params)
+        messages = [
+            Message(role="user", content="First question"),
+            Message(
+                role="assistant",
+                content="First answer",
+                info={"response_id": "resp_old"},
+            ),
+            Message(role="user", content="Follow-up"),
+        ]
+        requests: list[dict[str, Any]] = []
+
+        def send(request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return httpx.Response(
+                    400,
+                    request=request,
+                    json={
+                        "error": {
+                            "code": "previous_response_not_found",
+                            "message": "Missing response",
+                        }
+                    },
+                )
+            response = ResponsesAPIResponse(
+                id="resp_new", model=model.name, created_at=0, output=[]
+            )
+            if streaming:
+                event = {
+                    "type": "response.completed",
+                    "response": response.model_dump(),
+                }
+                return httpx.Response(
+                    200,
+                    request=request,
+                    text=f"data: {json.dumps(event)}\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx.Response(200, request=request, json=response.model_dump())
+
+        with patch.object(httpx.AsyncClient, "send", AsyncMock(side_effect=send)):
+            results = await model.call(messages, callbacks=[] if streaming else None)
+
+        assert results[-1].response_id
+        first, replay = requests
+        assert first.pop("previous_response_id") == "resp_old"
+        assert first.pop("input") == _convert_to_responses_input(messages[-1:])
+        assert "previous_response_id" not in replay
+        assert replay.pop("input") == _convert_to_responses_input(messages)
+        assert replay == first
+
+    @pytest.mark.parametrize(
+        ("code", "response_id", "attempts"),
+        [
+            ("invalid_value", "resp_old", 1),
+            ("previous_response_not_found", None, 1),
+            ("previous_response_not_found", "resp_old", 2),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_previous_response_error_propagates(
+        self, code: str, response_id: str | None, attempts: int
+    ) -> None:
+        model = self._responses_model()
+        messages = [
+            Message(role="assistant", content="Hi", info={"response_id": response_id}),
+            Message(role="user", content="Continue"),
+        ]
+
+        def reject(request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(
+                400,
+                request=request,
+                json={"error": {"code": code, "message": "Request rejected"}},
+            )
+
+        with (
+            patch.object(
+                httpx.AsyncClient, "send", AsyncMock(side_effect=reject)
+            ) as send,
+            pytest.raises(litellm.BadRequestError),
+        ):
+            await model.call(messages)
+        assert send.await_count == attempts
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.asyncio
+    async def test_stale_configured_response_id_propagates(
+        self, streaming: bool
+    ) -> None:
+        model = self._responses_model(previous_response_id="resp_old")
+        error = litellm.BadRequestError(
+            message="Missing response",
+            model=model.name,
+            llm_provider="openai",
+            response=httpx.Response(
+                400,
+                request=httpx.Request("POST", "https://api.openai.com/v1/responses"),
+            ),
+            body={"code": "previous_response_not_found"},
+        )
+        with (
+            patch("litellm.aresponses", AsyncMock(side_effect=error)) as send,
+            pytest.raises(litellm.BadRequestError) as raised,
+        ):
+            await model.call(
+                [Message(role="user", content="Continue")],
+                callbacks=[] if streaming else None,
+            )
+        assert raised.value is error
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert send.await_args.kwargs["previous_response_id"] == "resp_old"
 
     @pytest.mark.vcr(match_on=[*VCR_DEFAULT_MATCH_ON, "body"])
     @pytest.mark.asyncio
