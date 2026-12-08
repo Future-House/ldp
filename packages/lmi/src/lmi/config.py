@@ -84,7 +84,7 @@ def _chat_openai_endpoint(
         or litellm.model_fallbacks
     ):
         return None
-    aliases = litellm.model_alias_map or {}
+    aliases = litellm.model_alias_map
     if name in aliases:
         # Async Chat resolves the original name before expanding an alias.
         if custom_provider is None:
