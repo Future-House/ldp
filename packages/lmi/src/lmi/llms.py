@@ -37,6 +37,7 @@ from enum import StrEnum
 from inspect import isasyncgenfunction, isawaitable, signature
 from typing import Any, ClassVar, ParamSpec, TypeAlias, cast, overload
 
+import httpx
 import litellm
 from aviary.core import (
     Message,
@@ -52,6 +53,11 @@ from aviary.core import (
 )
 from aviary.message import MalformedMessageError
 from litellm import completion_cost
+from litellm.llms.bedrock.common_utils import (
+    extract_model_name_from_bedrock_arn,
+    get_bedrock_base_model,
+    strip_bedrock_routing_prefix,
+)
 from litellm.types.llms.openai import (
     ErrorEvent,
     OutputTextDeltaEvent,
@@ -62,6 +68,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 from litellm.types.utils import Usage
+from litellm.utils import _check_provider_match  # noqa: PLC2701
 from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseOutputMessage,
@@ -85,6 +92,7 @@ from lmi.cost_tracker import _requested_model_ctx, track_costs, track_costs_iter
 from lmi.exceptions import (
     AllModelsExhaustedError,
     JSONSchemaValidationError,
+    MissingToolCallError,
     ModelRefusalError,
     ResponseValidationError,
 )
@@ -312,6 +320,32 @@ def _extract_previous_response_id(
         if rid is not None:
             return rid, messages[i + 1 :]
     return None, messages
+
+
+def _is_previous_response_not_found(exc: litellm.BadRequestError) -> bool:
+    if exc.code is not None:
+        return (
+            exc.response.status_code == httpx.codes.BAD_REQUEST
+            and exc.code == "previous_response_not_found"
+        )
+
+    # LiteLLM can wrap the provider's HTTP error with an empty response body.
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (litellm.BadRequestError, httpx.HTTPStatusError)):
+            response = cause.response
+            if response.status_code != httpx.codes.BAD_REQUEST:
+                return False
+            try:
+                body = response.json()
+            except (ValueError, httpx.ResponseNotRead):
+                pass
+            else:
+                match body:
+                    case {"error": {"code": code}}:
+                        return bool(code == "previous_response_not_found")
+        cause = cause.__cause__ or cause.__context__
+    return False
 
 
 # List of possible refusal flags in finish_reason
@@ -1004,6 +1038,74 @@ class PassThroughRouter:  # TODO: add rate_limited
         return await litellm.aresponses(*args, **(self._default_kwargs | kwargs))
 
 
+def _tool_choice_metadata(name: str, custom_provider: str | None) -> dict | None:
+    if custom_provider and not name.startswith(f"{custom_provider}/"):
+        name = f"{custom_provider}/{name}"
+    if (metadata := litellm.model_cost.get(name)) is not None:
+        return metadata
+    catalog_lookup = getattr(litellm.utils, "get_model_info_helper", None)
+    if catalog_lookup is not None:
+        try:
+            info = catalog_lookup(
+                name, custom_llm_provider=custom_provider, catalog_only=True
+            )
+        except Exception:  # LiteLLM raises for models absent from its catalog.
+            return None
+        return litellm.model_cost.get(info["key"])
+
+    # LiteLLM 1.84's model-info lookup can call the provider. Read the loaded catalog only.
+    provider, _, bare_name = name.partition("/")
+    candidates: tuple[str, ...] = (bare_name,)
+    if provider == "bedrock":
+        bare_name = strip_bedrock_routing_prefix(bare_name)
+        region, separator, model_id = bare_name.partition("/")
+        if (
+            separator
+            and region in litellm.AmazonBedrockGlobalConfig().get_all_regions()
+        ):
+            bare_name = model_id
+        if bare_name.startswith("arn:"):
+            bare_name = extract_model_name_from_bedrock_arn(bare_name)
+        candidates = (bare_name, get_bedrock_base_model(bare_name))
+    for key in candidates:
+        metadata = litellm.model_cost.get(key)
+        if metadata and (
+            metadata.get("litellm_provider") is None
+            or _check_provider_match(metadata, provider)
+        ):
+            return metadata
+    return None
+
+
+def _adapt_required_tool_choice(call_kwargs: dict[str, Any]) -> bool:
+    """Use automatic choice when model metadata explicitly rules out forced calls."""
+    if (
+        not call_kwargs.get("tools")
+        or call_kwargs.get("tool_choice") != LLMModel.TOOL_CHOICE_REQUIRED
+    ):
+        return False
+    metadata = _tool_choice_metadata(
+        call_kwargs["model"], call_kwargs.get("custom_llm_provider")
+    )
+    if metadata is not None and metadata.get("supports_forced_tool_use") is False:
+        call_kwargs["tool_choice"] = LLMModel.MODEL_CHOOSES_TOOL
+        return True
+    return False
+
+
+def _require_tool_calls(results: list[LLMResult], model: str) -> None:
+    if not results or not all(
+        any(
+            isinstance(message, ToolRequestMessage) and message.tool_calls
+            for message in result.messages or []
+        )
+        for result in results
+    ):
+        raise MissingToolCallError(
+            f"{model} returned no tool call when one was required."
+        )
+
+
 def _without_tool_only_kwargs(call_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Return `call_kwargs` minus kwargs only valid alongside `tools`.
 
@@ -1019,6 +1121,18 @@ def _without_tool_only_kwargs(call_kwargs: dict[str, Any]) -> dict[str, Any]:
         for k, v in call_kwargs.items()
         if k not in {"parallel_tool_calls", "tool_choice"}
     }
+
+
+def _without_default_n(call_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return `call_kwargs` minus `n` when it asks for the default single completion.
+
+    Chat Completions already returns one choice when `n` is omitted, and some
+    models (e.g. OpenAI's gpt-6.2 family) reject any `n`, even `n=1`.
+    Returns a new dict rather than mutating the input.
+    """
+    if call_kwargs.get("n") != 1:
+        return call_kwargs
+    return {k: v for k, v in call_kwargs.items() if k != "n"}
 
 
 def _modify_call_kwargs(call_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -1272,16 +1386,36 @@ class LiteLLMModel(LLMModel):
             " (stream)" if streaming else "",
         )
         if spec.responses_api:
-            previous_response_id, messages = _extract_previous_response_id(messages)
-            tools = chat_kwargs.pop("tools", None)
-            if streaming:
-                gen = await self._aresponses_iter(
-                    messages, tools, previous_response_id, spec=spec, **chat_kwargs
-                )
-                return await _commit_stream(gen)
-            return await self._aresponses(
-                messages, tools, previous_response_id, spec=spec, **chat_kwargs
+            previous_response_id, delta = _extract_previous_response_id(messages)
+            configured_id = chat_kwargs.pop(
+                "previous_response_id", spec.extra_params.get("previous_response_id")
             )
+            tools = chat_kwargs.pop("tools", None)
+
+            async def send(
+                history: list[Message], response_id: str | None
+            ) -> list[LLMResult] | AsyncIterable[LLMResult]:
+                if streaming:
+                    gen = await self._aresponses_iter(
+                        history, tools, response_id, spec=spec, **chat_kwargs
+                    )
+                    return await _commit_stream(gen)
+                return await self._aresponses(
+                    history, tools, response_id, spec=spec, **chat_kwargs
+                )
+
+            if previous_response_id is None:
+                return await send(messages, configured_id)
+            try:
+                return await send(delta, previous_response_id)
+            except litellm.BadRequestError as exc:
+                if not _is_previous_response_not_found(exc):
+                    raise
+            logger.info(
+                "Retrying %s with full history after missing previous response.",
+                spec.name,
+            )
+            return await send(messages, None)
 
         # Chat Completions path: `tools` stays in chat_kwargs.
         if streaming:
@@ -1337,7 +1471,7 @@ class LiteLLMModel(LLMModel):
     # the order should be first request and then rate(token)
     @request_limited
     @rate_limited
-    async def acompletion(  # noqa: C901
+    async def acompletion(  # noqa: C901, PLR0915
         self, messages: list[Message], *, spec: ModelSpec | None = None, **kwargs
     ) -> list[LLMResult]:
         if spec is None:
@@ -1373,8 +1507,9 @@ class LiteLLMModel(LLMModel):
             )
 
         call_kwargs = {**spec.to_litellm_kwargs(), **kwargs, "messages": prompts}
-        call_kwargs = _without_tool_only_kwargs(call_kwargs)
+        call_kwargs = _without_default_n(_without_tool_only_kwargs(call_kwargs))
         call_kwargs = _modify_call_kwargs(call_kwargs)
+        adapted_tool_choice = _adapt_required_tool_choice(call_kwargs)
         try:
             completions = await track_costs(litellm.acompletion)(**call_kwargs)
         except Exception:
@@ -1464,6 +1599,8 @@ class LiteLLMModel(LLMModel):
                     finish_reason=choice.finish_reason,
                 )
             )
+        if adapted_tool_choice:
+            _require_tool_calls(results, used_model)
         await self._maybe_validate(results)
         return results
 
@@ -1514,7 +1651,7 @@ class LiteLLMModel(LLMModel):
             "stream": True,
             "stream_options": stream_options,
         }
-        call_kwargs = _without_tool_only_kwargs(call_kwargs)
+        call_kwargs = _without_default_n(_without_tool_only_kwargs(call_kwargs))
         call_kwargs = _modify_call_kwargs(call_kwargs)
         try:
             stream_completions = await track_costs_iter(litellm.acompletion)(
@@ -1622,8 +1759,11 @@ class LiteLLMModel(LLMModel):
         }
         if previous_response_id is not None:
             call_kwargs["previous_response_id"] = previous_response_id
+        else:
+            call_kwargs.pop("previous_response_id", None)
         call_kwargs = _modify_call_kwargs(call_kwargs)
 
+        adapted_tool_choice = _adapt_required_tool_choice(call_kwargs)
         try:
             response = await track_costs(
                 cast(
@@ -1654,7 +1794,7 @@ class LiteLLMModel(LLMModel):
         for msg in output_messages:
             msg.info = {**(msg.info or {}), **_response_info(response)}
 
-        return [
+        results = [
             LLMResult(
                 model=used_model,
                 text=text_content,
@@ -1668,6 +1808,10 @@ class LiteLLMModel(LLMModel):
                 response_id=response.id,
             )
         ]
+
+        if adapted_tool_choice:
+            _require_tool_calls(results, used_model)
+        return results
 
     def _build_result_from_response(
         self,
@@ -1722,6 +1866,8 @@ class LiteLLMModel(LLMModel):
         }
         if previous_response_id is not None:
             call_kwargs["previous_response_id"] = previous_response_id
+        else:
+            call_kwargs.pop("previous_response_id", None)
         call_kwargs = _modify_call_kwargs(call_kwargs)
 
         try:
@@ -1786,8 +1932,10 @@ class LiteLLMModel(LLMModel):
         """Shim to aviary.core.ToolSelector that supports tool schemae."""
         primary = cast("LLMConfig", self.llm_config).models[0]
 
-        async def _acompletion(**kw: Any) -> Any:
-            return await litellm.acompletion(**primary.to_litellm_kwargs(), **kw)
+        async def _acompletion(_model_name: str, /, **kw: Any) -> Any:
+            return await litellm.acompletion(
+                **_without_default_n(dict(**primary.to_litellm_kwargs(), **kw))  # noqa: FURB173
+            )
 
         tool_selector = ToolSelector(
             model_name=self.name, acompletion=track_costs(_acompletion)

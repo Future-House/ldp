@@ -107,6 +107,35 @@ jobs:
     needs: test-ldp-matrix
     steps:
       - run: test "${{ needs.test-ldp-matrix.result }}" = success
+  test-lmi-litellm-compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        litellm: ["1.84.1", "1.109.0"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v8.0.0
+        with:
+          enable-cache: true
+          python-version: "3.13"
+      - name: Verify installed LiteLLM version
+        run: >
+          uv run --frozen --with "litellm==${{ matrix.litellm }}" python -c
+          'from importlib.metadata import version; import sys;
+          installed = version("litellm"); assert installed == sys.argv[1], installed'
+          "${{ matrix.litellm }}"
+      - run: >
+          uv run --frozen --with "litellm==${{ matrix.litellm }}" python -m pytest --record-mode=none
+          packages/lmi/tests/test_config.py
+          packages/lmi/tests/test_dispatch.py
+          packages/lmi/tests/test_retry.py
+          packages/lmi/tests/test_llms.py::TestResponsesAPIIntegration
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+          OPENAI_API_KEY: test # pragma: allowlist secret
   test-lmi-matrix:
     runs-on: ubuntu-latest
     strategy:
@@ -128,6 +157,7 @@ jobs:
   test-lmi:
     runs-on: ubuntu-latest
     if: always()
-    needs: test-lmi-matrix
+    needs: [test-lmi-matrix, test-lmi-litellm-compatibility]
     steps:
       - run: test "${{ needs.test-lmi-matrix.result }}" = success
+      - run: test "${{ needs.test-lmi-litellm-compatibility.result }}" = success
