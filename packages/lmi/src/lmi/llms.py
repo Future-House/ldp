@@ -301,8 +301,12 @@ def _parse_responses_output(
 def _response_info(response: ResponsesAPIResponse) -> dict[str, Any]:
     """Response metadata to keep on each output message's ``info``."""
     info: dict[str, Any] = {"response_id": response.id, "status": response.status}
-    if response.incomplete_details is not None:
-        info["incomplete_details"] = response.incomplete_details.model_dump()
+    # LiteLLM before 1.109.0 leaves this a dict when instructions are a list
+    details = cast("BaseModel | dict[str, Any] | None", response.incomplete_details)
+    if details is not None:
+        info["incomplete_details"] = (
+            details if isinstance(details, dict) else details.model_dump()
+        )
     return info
 
 

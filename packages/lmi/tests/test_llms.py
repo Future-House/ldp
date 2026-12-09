@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from aviary.core import Message, Tool, ToolCall, ToolRequestMessage, ToolResponseMessage
 from aviary.utils import encode_image_to_base64
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.llms.openai import ErrorEvent, ResponseAPIUsage, ResponsesAPIResponse
 from openai.types.responses import (
     ResponseFunctionToolCall,
@@ -1670,6 +1671,7 @@ class TestResponsesAPI:
 
         for result in (non_streaming, streaming):
             assert result.text is None
+            assert result.messages
             assert len(result.messages) == 1
             assert result.messages[0].info == {
                 "refusal": "I can't help.",
@@ -1698,6 +1700,7 @@ class TestResponsesAPI:
         streaming = model._build_result_from_response(response, [])
 
         for result in (non_streaming, streaming):
+            assert result.messages
             assert len(result.messages) == 1
             assert result.messages[0].content is None
             assert result.messages[0].info == {
@@ -1705,6 +1708,31 @@ class TestResponsesAPI:
                 "status": "incomplete",
                 "incomplete_details": {"reason": "content_filter"},
             }
+
+    def test_incomplete_response_with_list_instructions_keeps_details(self) -> None:
+        model = LiteLLMModel(name="gpt-4o-mini")
+        raw_response = httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": model.name,
+                "instructions": [{"role": "developer", "content": "Answer briefly."}],
+                "status": "incomplete",
+                "incomplete_details": {"reason": "content_filter"},
+                "output": [],
+            },
+        )
+        response = OpenAIResponsesAPIConfig().transform_response_api_response(
+            model.name, raw_response, Mock()
+        )
+        result = model._build_result_from_response(response, [])
+        assert result.messages
+        assert result.messages[0].info == {
+            "response_id": "resp_1",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "content_filter"},
+        }
 
     @pytest.mark.asyncio
     async def test_cache_usage_propagated(self) -> None:
