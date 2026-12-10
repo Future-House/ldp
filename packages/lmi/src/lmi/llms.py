@@ -1403,7 +1403,11 @@ class LiteLLMModel(LLMModel):
         # These chat routes nest tool-result images and match function responses by ID.
         route = chat_kwargs.get("model", spec.extra_params.get("model", spec.name))
         if spec.responses_api or route not in _GEMINI_STRUCTURED_TOOL_ROUTES:
-            messages = self._maybe_patch_gemini_tool_response_messages(messages)
+            # Heron's compatibility hook reads self.name to identify Vertex Neon.
+            routed_model = (
+                self if route == self.name else self.model_copy(update={"name": route})
+            )
+            messages = routed_model._maybe_patch_gemini_tool_response_messages(messages)
 
         if spec.responses_api:
             previous_response_id, delta = _extract_previous_response_id(messages)
@@ -1655,7 +1659,13 @@ class LiteLLMModel(LLMModel):
         # cast is necessary for LiteLLM typing bug: https://github.com/BerriAI/litellm/issues/7641
         prompts = cast(
             "list[litellm.types.llms.openai.AllMessageValues]",
-            [m.model_dump(by_alias=True) for m in messages if m.content],
+            [
+                m.model_dump(by_alias=True)
+                for m in messages
+                if m.content
+                or isinstance(m, ToolResponseMessage)
+                or (isinstance(m, ToolRequestMessage) and m.tool_calls)
+            ],
         )
         stream_options = {
             "include_usage": True,
