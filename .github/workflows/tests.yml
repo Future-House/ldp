@@ -113,6 +113,9 @@ jobs:
       fail-fast: false
       matrix:
         litellm: ["1.84.1", "1.109.0"]
+        include:
+          - litellm: "1.84.1" # Only nested stream errors are supported.
+            pytest_addopts: --deselect=packages/lmi/tests/test_llms.py::TestResponsesAPI::test_stream_error_message[False]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -132,8 +135,10 @@ jobs:
           packages/lmi/tests/test_config.py
           packages/lmi/tests/test_dispatch.py
           packages/lmi/tests/test_retry.py
+          packages/lmi/tests/test_llms.py::TestResponsesAPI
           packages/lmi/tests/test_llms.py::TestResponsesAPIIntegration
         env:
+          PYTEST_ADDOPTS: ${{ matrix.pytest_addopts }}
           LITELLM_LOCAL_MODEL_COST_MAP: "True"
           OPENAI_API_KEY: test # pragma: allowlist secret
   test-lmi-matrix:
