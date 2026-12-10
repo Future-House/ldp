@@ -10,19 +10,22 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import litellm
 import pytest
-from aviary.core import Message, Tool, ToolRequestMessage
+from aviary.core import Message, Tool, ToolCall, ToolRequestMessage, ToolResponseMessage
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
+    Delta,
     Function,
     ModelResponse,
+    StreamingChoices,
     Usage,
 )
 from litellm.types.utils import Message as LiteLLMMessage
@@ -38,7 +41,7 @@ from lmi.exceptions import (
     MissingToolCallError,
     ModelRefusalError,
 )
-from lmi.llms import LiteLLMModel, _adapt_required_tool_choice, _commit_stream
+from lmi.llms import LiteLLMModel, LLMModel, _adapt_required_tool_choice, _commit_stream
 from lmi.types import LLMResult
 
 
@@ -588,6 +591,159 @@ class TestCallEndToEnd:
         assert results[0].model == FALLBACK
         models_tried = [call.kwargs["model"] for call in mock_call.await_args_list]
         assert models_tried == [PRIMARY, FALLBACK]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("primary", "fallback"),
+        [
+            ("vertex_ai/gemini-4-neon", "gemini/gemini-3-pro-preview"),
+            ("gemini/gemini-3-pro-preview", "vertex_ai/gemini-4-neon"),
+            ("vertex_ai/gemini-4-neon", "gpt-4o"),
+            ("gpt-4o", "gemini/gemini-3-pro-preview"),
+            ("gpt-4o", "openrouter/google/gemini-3.1-pro-preview"),
+            ("openrouter/google/gemini-3.1-pro-preview", "gemini/gemini-3-pro-preview"),
+        ],
+    )
+    async def test_gemini_tool_role_on_fallback(
+        self, primary: str, fallback: str
+    ) -> None:
+        model = LiteLLMModel(
+            name=primary, llm_config=_two_model_chain(primary, fallback)
+        )
+        call = ToolCall.from_name("read")
+        result = ToolResponseMessage.from_call(call, content="done")
+        with patch(
+            "litellm.acompletion",
+            AsyncMock(
+                side_effect=[
+                    _context_overflow_exc(primary),
+                    _fake_chat_response(fallback),
+                ]
+            ),
+        ) as completion:
+            await model.call([ToolRequestMessage(tool_calls=[call]), result])
+
+        roles = {
+            "vertex_ai/gemini-4-neon": "tool"
+            if version("litellm") == "1.109.0"
+            else "user",
+            "gemini/gemini-3-pro-preview": "user",
+            "gpt-4o": "tool",
+            "openrouter/google/gemini-3.1-pro-preview": "tool",
+        }
+        assert [
+            (attempt.kwargs["model"], attempt.kwargs["messages"][-1]["role"])
+            for attempt in completion.await_args_list
+        ] == [(primary, roles[primary]), (fallback, roles[fallback])]
+        assert result.role == "tool"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spec_provider", "override", "alias_target", "expected"),
+        [
+            ("openrouter", "vertex_ai", None, "native"),
+            ("vertex_ai", "openrouter", None, "tool"),
+            (None, None, "gemini/gemini-3-pro-preview", "user"),
+        ],
+    )
+    async def test_gemini_tool_role_with_route_overrides(
+        self,
+        spec_provider: str | None,
+        override: str | None,
+        alias_target: str | None,
+        expected: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        name = "vertex_ai/gemini-4-neon" if alias_target else "gemini-4-neon"
+        if alias_target:
+            monkeypatch.setitem(litellm.model_alias_map, name, alias_target)
+        spec = ModelSpec(name=name, extra_params={"custom_llm_provider": spec_provider})
+        model = LiteLLMModel(name=name, llm_config=LLMConfig(models=[spec]))
+        call = ToolCall.from_name("read")
+        with patch(
+            "litellm.acompletion", AsyncMock(return_value=_fake_chat_response(name))
+        ) as completion:
+            await model.call(
+                [
+                    ToolRequestMessage(tool_calls=[call]),
+                    ToolResponseMessage.from_call(call, "done"),
+                ],
+                custom_llm_provider=override,
+            )
+        if expected == "native":
+            expected = "tool" if version("litellm") == "1.109.0" else "user"
+        assert completion.await_args_list[0].kwargs["messages"][-1]["role"] == expected
+
+    @pytest.mark.asyncio
+    async def test_neon_compatibility_hook_on_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        primary, neon = "gemini/gemini-3-pro-preview", "vertex_ai/gemini-4-neon"
+        model = LiteLLMModel(name=primary, llm_config=_two_model_chain(primary, neon))
+        original = LLMModel._maybe_patch_gemini_tool_response_messages
+
+        def preserve_neon(self: LLMModel, messages: list[Message]) -> list[Message]:
+            return messages if self.name == neon else original(self, messages)
+
+        monkeypatch.setattr(
+            LLMModel, "_maybe_patch_gemini_tool_response_messages", preserve_neon
+        )
+        call = ToolCall.from_name("read")
+        with patch(
+            "litellm.acompletion",
+            AsyncMock(
+                side_effect=[_context_overflow_exc(primary), _fake_chat_response(neon)]
+            ),
+        ) as completion:
+            await model.call([
+                ToolRequestMessage(tool_calls=[call]),
+                ToolResponseMessage.from_call(call, content="done"),
+            ])
+
+        assert [
+            a.kwargs["messages"][-1]["role"] for a in completion.await_args_list
+        ] == ["user", "tool"]
+        assert model.name == primary
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model_name", ["vertex_ai/gemini-4-neon", "gemini/gemini-3-pro-preview"]
+    )
+    @pytest.mark.parametrize("content", ["done", ""])
+    async def test_streaming_tool_history(self, model_name: str, content: str) -> None:
+        model = LiteLLMModel(name=model_name)
+        call = ToolCall.from_name("read")
+        request = ToolRequestMessage(tool_calls=[call])
+        result = ToolResponseMessage.from_call(call, content=content)
+
+        async def stream() -> AsyncIterator[litellm.ModelResponseStream]:  # noqa: RUF029
+            yield litellm.ModelResponseStream(
+                model=model.name,
+                choices=[
+                    StreamingChoices(
+                        delta=Delta(role="assistant", content="ok"),
+                        finish_reason="stop",
+                    )
+                ],
+            )
+
+        with patch(
+            "litellm.acompletion", AsyncMock(return_value=stream())
+        ) as completion:
+            await model.call([request, result], callbacks=[])
+
+        expected_role = (
+            "tool"
+            if model_name == "vertex_ai/gemini-4-neon"
+            and version("litellm") == "1.109.0"
+            else "user"
+        )
+        (attempt,) = completion.await_args_list
+        assert attempt.kwargs["messages"] == [
+            request.model_dump(by_alias=True),
+            result.model_dump(by_alias=True) | {"role": expected_role},
+        ]
+        assert result.role == "tool"
 
     @pytest.mark.asyncio
     async def test_refusal_triggers_fallback(self) -> None:
