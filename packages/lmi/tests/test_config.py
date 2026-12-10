@@ -216,6 +216,32 @@ class TestModelSpec:
             "gpt-4o-mini", responses_api=responses_api, **extras
         ).is_first_party_openai()
 
+    @pytest.mark.parametrize(
+        ("name", "responses_api", "overrides", "expected"),
+        [
+            ("gemini-3-unknown-deployment", False, {}, None),
+            ("gemini-3.1-pro-preview", False, {}, "vertex_ai/gemini-3.1-pro-preview"),
+            (
+                "gemini-3.1-pro-preview",
+                False,
+                {"api_base": "https://api.deepinfra.com/v1/openai"},
+                None,
+            ),
+            ("openrouter/google/gemini-4-neon", True, {}, None),
+            ("vertex_ai/gemini-4-neon", True, {}, "vertex_ai/gemini-4-neon"),
+            ("vertex_ai_beta/gemini-4-neon", False, {}, "vertex_ai_beta/gemini-4-neon"),
+        ],
+    )
+    def test_gemini_tool_rewrite_route(
+        self,
+        name: str,
+        responses_api: bool,
+        overrides: dict[str, Any],
+        expected: str | None,
+    ) -> None:
+        spec = ModelSpec(name=name, responses_api=responses_api)
+        assert spec.gemini_tool_rewrite_route(overrides) == expected
+
     def test_minimal(self) -> None:
         spec = ModelSpec(name="gpt-4o-mini")
         assert spec.name == "gpt-4o-mini"
