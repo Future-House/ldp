@@ -34,6 +34,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from importlib.metadata import version
 from inspect import isasyncgenfunction, isawaitable, signature
 from typing import Any, ClassVar, ParamSpec, TypeAlias, cast, overload
 
@@ -111,6 +112,20 @@ from . import (
 logger = logging.getLogger(__name__)
 
 _RESPONSES_CALL_ID_MAX_LENGTH = 64
+_GEMINI_STRUCTURED_TOOL_ROUTES = (
+    {
+        f"{provider}/{model}"
+        for provider in ("vertex_ai", "gemini")
+        for model in (
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash",
+            "gemini-4-argon",
+            "gemini-4-neon",
+        )
+    }
+    if version("litellm") == "1.109.0"
+    else set()
+)
 
 
 def _convert_content_block_for_responses(block: dict[str, Any]) -> dict[str, Any]:
@@ -709,11 +724,8 @@ class LLMModel(ABC, BaseModel):
     def _maybe_patch_gemini_tool_response_messages(
         self, messages: list[Message]
     ) -> list[Message]:
-        """As of 2025-11-18, Gemini 3/4 doesn't accept role="tool" in ToolResponseMessage.
-
-        This function patches it to role="user".
-        """
-        if not any(version in self.name for version in ("gemini-3", "gemini-4")):
+        """Rewrite Gemini 3/4 tool results as user messages for legacy image handling."""
+        if not any(family in self.name for family in ("gemini-3", "gemini-4")):
             return messages
 
         return [
@@ -752,7 +764,6 @@ class LLMModel(ABC, BaseModel):
         Raises:
             ValueError: If the LLM type is unknown.
         """
-        messages = self._maybe_patch_gemini_tool_response_messages(messages)
         # Shallow copy because downstream code only mutates top-level keys.
         # Trying to avoid a deepcopy if not needed. If a future edit adds
         # a nested in-place mutation here, this needs revisiting.
@@ -1389,6 +1400,11 @@ class LiteLLMModel(LLMModel):
             "responses" if spec.responses_api else "chat",
             " (stream)" if streaming else "",
         )
+        # These chat routes nest tool-result images and match function responses by ID.
+        route = chat_kwargs.get("model", spec.extra_params.get("model", spec.name))
+        if spec.responses_api or route not in _GEMINI_STRUCTURED_TOOL_ROUTES:
+            messages = self._maybe_patch_gemini_tool_response_messages(messages)
+
         if spec.responses_api:
             previous_response_id, delta = _extract_previous_response_id(messages)
             configured_id = chat_kwargs.pop(

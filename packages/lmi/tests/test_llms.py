@@ -4,6 +4,7 @@ import pickle
 import re
 from collections.abc import AsyncIterator
 from functools import partial
+from importlib.metadata import version
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -1260,19 +1261,29 @@ def test_gemini_4_vertex_reasoning_without_unqualified_metadata(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model_name", "expected_role"),
+    ("model_name", "legacy_role", "role_on_1_109"),
     [
-        ("vertex_ai/gemini-3-pro-preview", "user"),
-        ("gemini/gemini-3-pro-preview", "user"),
-        ("vertex_ai/gemini-4-argon", "user"),
-        ("gemini/gemini-4-argon", "user"),
-        ("vertex_ai/gemini-2.5-pro", "tool"),
-        (CommonLLMNames.GPT_4O.value, "tool"),
+        ("vertex_ai/gemini-3-pro-preview", "user", "user"),
+        ("gemini/gemini-3-pro-preview", "user", "user"),
+        ("vertex_ai/gemini-3.1-pro-preview", "user", "tool"),
+        ("gemini/gemini-3.1-pro-preview", "user", "tool"),
+        ("vertex_ai/gemini-3.5-flash", "user", "tool"),
+        ("gemini/gemini-3.5-flash", "user", "tool"),
+        ("vertex_ai/gemini-4-argon", "user", "tool"),
+        ("gemini/gemini-4-argon", "user", "tool"),
+        ("vertex_ai/gemini-4-neon", "user", "tool"),
+        ("gemini/gemini-4-neon", "user", "tool"),
+        ("vertex_ai/gemini-2.5-pro", "tool", "tool"),
+        (CommonLLMNames.GPT_4O.value, "tool", "tool"),
     ],
 )
 @pytest.mark.parametrize("with_image", [False, True])
 async def test_gemini_tool_responses(
-    model_name: str, expected_role: str, with_image: bool, png_image: bytes
+    model_name: str,
+    legacy_role: str,
+    role_on_1_109: str,
+    with_image: bool,
+    png_image: bytes,
 ) -> None:
     model = LiteLLMModel(name=model_name)
     content = (
@@ -1309,6 +1320,7 @@ async def test_gemini_tool_responses(
 
     sent = completion.call_args.kwargs["messages"]
     assert sent[:-1] == original[:-1]
+    expected_role = role_on_1_109 if version("litellm") == "1.109.0" else legacy_role
     assert sent[-1] == original[-1] | {"role": expected_role}
     assert [message.model_dump() for message in messages] == original
 

@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import litellm
 import pytest
-from aviary.core import Message, Tool, ToolRequestMessage
+from aviary.core import Message, Tool, ToolCall, ToolRequestMessage, ToolResponseMessage
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -588,6 +589,39 @@ class TestCallEndToEnd:
         assert results[0].model == FALLBACK
         models_tried = [call.kwargs["model"] for call in mock_call.await_args_list]
         assert models_tried == [PRIMARY, FALLBACK]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("neon_first", [False, True])
+    async def test_gemini_tool_role_on_fallback(self, neon_first: bool) -> None:
+        neon = "vertex_ai/gemini-4-neon"
+        legacy = "gemini/gemini-3-pro-preview"
+        primary, fallback = (neon, legacy) if neon_first else (legacy, neon)
+        model = LiteLLMModel(
+            name=primary, llm_config=_two_model_chain(primary, fallback)
+        )
+        call = ToolCall.from_name("read")
+        result = ToolResponseMessage.from_call(call, content="done")
+        with patch(
+            "litellm.acompletion",
+            AsyncMock(
+                side_effect=[
+                    _context_overflow_exc(primary),
+                    _fake_chat_response(fallback),
+                ]
+            ),
+        ) as completion:
+            await model.call([ToolRequestMessage(tool_calls=[call]), result])
+
+        neon_role = "tool" if version("litellm") == "1.109.0" else "user"
+        assert [
+            (attempt.kwargs["model"], attempt.kwargs["messages"][-1]["role"])
+            for attempt in completion.await_args_list
+        ] == (
+            [(neon, neon_role), (legacy, "user")]
+            if neon_first
+            else [(legacy, "user"), (neon, neon_role)]
+        )
+        assert result.role == "tool"
 
     @pytest.mark.asyncio
     async def test_refusal_triggers_fallback(self) -> None:
