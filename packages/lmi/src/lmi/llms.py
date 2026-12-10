@@ -1401,8 +1401,10 @@ class LiteLLMModel(LLMModel):
             " (stream)" if streaming else "",
         )
         # These chat routes nest tool-result images and match function responses by ID.
-        route = chat_kwargs.get("model", spec.extra_params.get("model", spec.name))
-        if spec.responses_api or route not in _GEMINI_STRUCTURED_TOOL_ROUTES:
+        route = spec.gemini_tool_rewrite_route(chat_kwargs)
+        if route is not None and (
+            spec.responses_api or route not in _GEMINI_STRUCTURED_TOOL_ROUTES
+        ):
             # Heron's compatibility hook reads self.name to identify Vertex Neon.
             routed_model = (
                 self if route == self.name else self.model_copy(update={"name": route})

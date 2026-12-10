@@ -138,6 +138,7 @@ jobs:
           packages/lmi/tests/test_llms.py::TestResponsesAPI
           packages/lmi/tests/test_llms.py::TestResponsesAPIIntegration
           packages/lmi/tests/test_llms.py::test_gemini_tool_responses
+          packages/lmi/tests/test_llms.py::test_gemini_serialized_tool_results
         env:
           PYTEST_ADDOPTS: ${{ matrix.pytest_addopts }}
           LITELLM_LOCAL_MODEL_COST_MAP: "True"

@@ -600,6 +600,8 @@ class TestCallEndToEnd:
             ("gemini/gemini-3-pro-preview", "vertex_ai/gemini-4-neon"),
             ("vertex_ai/gemini-4-neon", "gpt-4o"),
             ("gpt-4o", "gemini/gemini-3-pro-preview"),
+            ("gpt-4o", "openrouter/google/gemini-3.1-pro-preview"),
+            ("openrouter/google/gemini-3.1-pro-preview", "gemini/gemini-3-pro-preview"),
         ],
     )
     async def test_gemini_tool_role_on_fallback(
@@ -627,12 +629,50 @@ class TestCallEndToEnd:
             else "user",
             "gemini/gemini-3-pro-preview": "user",
             "gpt-4o": "tool",
+            "openrouter/google/gemini-3.1-pro-preview": "tool",
         }
         assert [
             (attempt.kwargs["model"], attempt.kwargs["messages"][-1]["role"])
             for attempt in completion.await_args_list
         ] == [(primary, roles[primary]), (fallback, roles[fallback])]
         assert result.role == "tool"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spec_provider", "override", "alias_target", "expected"),
+        [
+            ("openrouter", "vertex_ai", None, "native"),
+            ("vertex_ai", "openrouter", None, "tool"),
+            (None, None, "gemini/gemini-3-pro-preview", "user"),
+        ],
+    )
+    async def test_gemini_tool_role_with_route_overrides(
+        self,
+        spec_provider: str | None,
+        override: str | None,
+        alias_target: str | None,
+        expected: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        name = "vertex_ai/gemini-4-neon" if alias_target else "gemini-4-neon"
+        if alias_target:
+            monkeypatch.setitem(litellm.model_alias_map, name, alias_target)
+        spec = ModelSpec(name=name, extra_params={"custom_llm_provider": spec_provider})
+        model = LiteLLMModel(name=name, llm_config=LLMConfig(models=[spec]))
+        call = ToolCall.from_name("read")
+        with patch(
+            "litellm.acompletion", AsyncMock(return_value=_fake_chat_response(name))
+        ) as completion:
+            await model.call(
+                [
+                    ToolRequestMessage(tool_calls=[call]),
+                    ToolResponseMessage.from_call(call, "done"),
+                ],
+                custom_llm_provider=override,
+            )
+        if expected == "native":
+            expected = "tool" if version("litellm") == "1.109.0" else "user"
+        assert completion.await_args_list[0].kwargs["messages"][-1]["role"] == expected
 
     @pytest.mark.asyncio
     async def test_neon_compatibility_hook_on_fallback(

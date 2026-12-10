@@ -239,6 +239,35 @@ class ModelSpec(BaseModel):
             out["api_key"] = self.api_key.get_secret_value()
         return out
 
+    def gemini_tool_rewrite_route(self, overrides: dict[str, Any]) -> str | None:
+        """Identify a native Gemini 3/4 route using this attempt's routing parameters."""
+        params = self.to_litellm_kwargs() | overrides
+        model = params["model"]
+        if not self.responses_api:
+            if litellm.model_alias_map:
+                model = litellm.model_alias_map.get(model, model)
+            if params.get("azure") is True or params.get("deployment_id") is not None:
+                return None
+        if params.get("use_litellm_proxy") or not any(
+            family in model for family in ("gemini-3", "gemini-4")
+        ):
+            return None
+        api_base = params.get("base_url") or params.get("api_base")
+        try:
+            name, provider, _ = _resolve_spec_route(
+                model,
+                params.get("custom_llm_provider"),
+                api_base,
+                responses_params=GenericLiteLLMParams(api_base=api_base)
+                if self.responses_api
+                else None,
+            )
+        except litellm.BadRequestError:
+            return None
+        if provider in {"gemini", "vertex_ai", "vertex_ai_beta"}:
+            return f"{provider}/{name}"
+        return None
+
     def is_first_party_openai(self) -> bool:
         """Return whether this spec can be identified as targeting the standard OpenAI endpoint."""
         params = self.to_litellm_kwargs()
