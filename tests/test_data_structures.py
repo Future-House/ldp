@@ -1,8 +1,32 @@
+from pathlib import Path
+
 import networkx as nx
 import pytest
 from aviary.core import Message, ToolResponseMessage, join
 
-from ldp.data_structures import Transition, TransitionTree
+from ldp.data_structures import Trajectory, Transition, TransitionTree
+
+
+@pytest.mark.asyncio
+async def test_failed_trajectory_jsonl_roundtrip(tmp_path: Path) -> None:
+    step = Transition(
+        timestep=0,
+        agent_state=None,
+        next_agent_state=None,
+        observation=[Message(content="Hello")],
+        next_observation=[],
+        action=None,
+        done=True,
+        metadata={"exception": "ValueError('Cannot select a tool')"},
+    )
+    trajectory = Trajectory(traj_id="failed-run", steps=[step])
+    path = tmp_path / "failed.jsonl"
+
+    await trajectory.to_jsonl(path)
+    restored = Trajectory.from_jsonl(path)
+
+    assert restored.failed
+    assert restored == trajectory
 
 
 def test_tree_mc_value():
