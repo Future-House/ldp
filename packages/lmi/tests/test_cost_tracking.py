@@ -10,7 +10,13 @@ import litellm
 import numpy as np
 import pytest
 from aviary.core import Message
-from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    ResponseAPIUsage,
+    ResponseCompletedEvent,
+    ResponseCreatedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+)
 
 import lmi
 from lmi import cost_tracking_ctx
@@ -296,6 +302,37 @@ class TestCostTrackerCallback:
             assert len(callback_calls) == 1
             assert callback_calls[0] == mock_response
             assert GLOBAL_COST_TRACKER.lifetime_cost_usd > 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("terminal", "event_type"),
+        [
+            (ResponseCompletedEvent, "response.completed"),
+            (ResponseIncompleteEvent, "response.incomplete"),
+        ],
+    )
+    async def test_streamed_responses_usage(self, terminal, event_type, monkeypatch):
+        response = ResponsesAPIResponse(
+            id="resp-1",
+            model="gpt-5",
+            created_at=_CREATED,
+            output=[],
+            usage=ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+        )
+        events = [
+            ResponseCreatedEvent(type="response.created", response=response),
+            terminal(type=event_type, response=response),
+        ]
+
+        async def stream():  # noqa: RUF029
+            for event in events:
+                yield event
+
+        callback = AsyncMock()
+        monkeypatch.setattr(GLOBAL_COST_TRACKER, "_callbacks", [callback])
+        with cost_tracking_ctx(), assert_costs_increased():
+            assert [event async for event in TrackedStreamWrapper(stream())] == events
+        callback.assert_awaited_once_with(response)
 
     @pytest.mark.asyncio
     async def test_stream_wrapper_only_records_final_chunk(self):

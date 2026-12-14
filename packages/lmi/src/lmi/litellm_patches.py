@@ -45,13 +45,7 @@ _apply_model_dump_patch()
 # Error: "Tool config, tools and system instruction should not be set in the
 # request when using cached content." (400 INVALID_ARGUMENT)
 #
-# Root cause: _transform_request_body adds tools, toolConfig, and system_instruction
-# to the request unconditionally, even when cachedContent is present.
-# https://github.com/BerriAI/litellm/blob/v1.82.3/litellm/llms/vertex_ai/gemini/transformation.py
-#
-# This patch wraps _transform_request_body to strip those fields from the request
-# when cachedContent is set, since they're already included in the cached content.
-#
+# LiteLLM only strips these fields when modify_params is enabled.
 # Upstream issue (closed by stale bot, not fixed):
 # https://github.com/BerriAI/litellm/issues/17304
 def _apply_vertex_caching_fix():
@@ -62,7 +56,13 @@ def _apply_vertex_caching_fix():
     except ImportError:
         return  # Vertex support not available, skip patch
 
-    original_transform_request_body = _vertex_transform._transform_request_body
+    # LiteLLM 1.84.1 calls the private builder, 1.109.0 calls the public one.
+    builder = (
+        "transform_request_body"
+        if hasattr(_vertex_transform, "transform_request_body")
+        else "_transform_request_body"
+    )
+    original_transform_request_body = getattr(_vertex_transform, builder)
 
     def _patched_transform_request_body(*args, **kwargs):
         data = original_transform_request_body(*args, **kwargs)
@@ -74,7 +74,7 @@ def _apply_vertex_caching_fix():
             data.pop("system_instruction", None)
         return data
 
-    _vertex_transform._transform_request_body = _patched_transform_request_body
+    setattr(_vertex_transform, builder, _patched_transform_request_body)
 
 
 _apply_vertex_caching_fix()
