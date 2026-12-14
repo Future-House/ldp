@@ -139,6 +139,8 @@ jobs:
           packages/lmi/tests/test_llms.py::TestResponsesAPIIntegration
           packages/lmi/tests/test_llms.py::test_gemini_tool_responses
           packages/lmi/tests/test_llms.py::test_gemini_serialized_tool_results
+          packages/lmi/tests/test_cost_tracking.py::TestCostTrackerCallback::test_streamed_responses_usage
+          packages/lmi/tests/test_litellm_patches.py::TestVertexCachingPatch
         env:
           PYTEST_ADDOPTS: ${{ matrix.pytest_addopts }}
           LITELLM_LOCAL_MODEL_COST_MAP: "True"

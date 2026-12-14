@@ -6,11 +6,22 @@ from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
 import litellm
-from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesTerminalEvent
+from litellm.types.llms.openai import (
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+)
 
 from lmi.types import LLMResponse
 
 logger = logging.getLogger(__name__)
+
+_TERMINAL_EVENTS = (
+    ResponseCompletedEvent,
+    ResponseIncompleteEvent,
+    ResponseFailedEvent,
+)
 
 # Context variable to track the requested model name during LLM calls.
 # Used to fix Vertex AI cost tracking - see https://github.com/BerriAI/litellm/issues/10181
@@ -189,7 +200,7 @@ class TrackedStreamWrapper:
             try:
                 await GLOBAL_COST_TRACKER.record(
                     response.response
-                    if isinstance(response, ResponsesTerminalEvent)
+                    if isinstance(response, _TERMINAL_EVENTS)
                     else response
                 )
             finally:

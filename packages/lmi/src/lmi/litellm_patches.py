@@ -56,7 +56,13 @@ def _apply_vertex_caching_fix():
     except ImportError:
         return  # Vertex support not available, skip patch
 
-    original_transform_request_body = _vertex_transform.transform_request_body
+    # LiteLLM 1.84.1 calls the private builder, 1.109.0 calls the public one.
+    builder = (
+        "transform_request_body"
+        if hasattr(_vertex_transform, "transform_request_body")
+        else "_transform_request_body"
+    )
+    original_transform_request_body = getattr(_vertex_transform, builder)
 
     def _patched_transform_request_body(*args, **kwargs):
         data = original_transform_request_body(*args, **kwargs)
@@ -68,7 +74,7 @@ def _apply_vertex_caching_fix():
             data.pop("system_instruction", None)
         return data
 
-    _vertex_transform.transform_request_body = _patched_transform_request_body
+    setattr(_vertex_transform, builder, _patched_transform_request_body)
 
 
 _apply_vertex_caching_fix()
