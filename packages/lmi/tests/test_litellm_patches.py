@@ -35,7 +35,7 @@ class TestVertexCachingPatch:
         "cache_id", [None, "projects/123/locations/us/cachedContents/abc"]
     )
     async def test_async_vertex_request(self, cache_id):
-        assert litellm.modify_params is False
+        assert not litellm.modify_params
         body = await transformation.async_transform_request_body(
             gemini_api_key=None,
             messages=[
