@@ -6,7 +6,7 @@ from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
 import litellm
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesTerminalEvent
 
 from lmi.types import LLMResponse
 
@@ -187,7 +187,11 @@ class TrackedStreamWrapper:
             # Set context variable before record() for correct model tracking
             token = _requested_model_ctx.set(self._requested_model)
             try:
-                await GLOBAL_COST_TRACKER.record(response)
+                await GLOBAL_COST_TRACKER.record(
+                    response.response
+                    if isinstance(response, ResponsesTerminalEvent)
+                    else response
+                )
             finally:
                 _requested_model_ctx.reset(token)
         return response

@@ -4,6 +4,10 @@ These tests verify that the monkeypatches are correctly applied without
 requiring actual API calls.
 """
 
+from unittest.mock import Mock
+
+import litellm
+import pytest
 from litellm.llms.vertex_ai.gemini import transformation
 
 
@@ -26,48 +30,40 @@ class TestModelDumpPatch:
 class TestVertexCachingPatch:
     """Tests for the Vertex AI context caching fix."""
 
-    def test_transform_is_patched(self):
-        """Verify _transform_request_body is patched."""
-        method = transformation._transform_request_body
-        assert hasattr(method, "__closure__")
-        assert method.__closure__ is not None
-
-    def test_patch_logic_removes_fields_when_cached_content_present(self):
-        """Verify filtering logic removes conflicting fields when cachedContent is set."""
-        data = {
-            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
-            "cachedContent": "projects/123/locations/us/cachedContents/abc",
-            "tools": [{"function_declarations": [{"name": "test_tool"}]}],
-            "toolConfig": {"function_calling_config": {"mode": "AUTO"}},
-            "system_instruction": {"parts": [{"text": "Be helpful"}]},
-        }
-
-        if data.get("cachedContent") is not None:
-            data.pop("tools", None)
-            data.pop("toolConfig", None)
-            data.pop("system_instruction", None)
-
-        assert "cachedContent" in data
-        assert "tools" not in data
-        assert "toolConfig" not in data
-        assert "system_instruction" not in data
-        assert "contents" in data
-
-    def test_patch_logic_preserves_fields_when_no_cached_content(self):
-        """Verify filtering logic preserves fields when cachedContent is NOT set."""
-        data = {
-            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
-            "tools": [{"function_declarations": [{"name": "test_tool"}]}],
-            "toolConfig": {"function_calling_config": {"mode": "AUTO"}},
-            "system_instruction": {"parts": [{"text": "Be helpful"}]},
-        }
-
-        if data.get("cachedContent") is not None:
-            data.pop("tools", None)
-            data.pop("toolConfig", None)
-            data.pop("system_instruction", None)
-
-        assert "tools" in data
-        assert "toolConfig" in data
-        assert "system_instruction" in data
-        assert "contents" in data
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cache_id", [None, "projects/123/locations/us/cachedContents/abc"]
+    )
+    async def test_async_vertex_request(self, cache_id):
+        assert litellm.modify_params is False
+        body = await transformation.async_transform_request_body(
+            gemini_api_key=None,
+            messages=[
+                {"role": "system", "content": "Be helpful"},
+                {"role": "user", "content": "Hello"},
+            ],
+            api_base=None,
+            model="gemini-2.5-flash",
+            client=None,
+            timeout=10,
+            extra_headers=None,
+            optional_params={
+                "cached_content": cache_id,
+                "tools": [{"function_declarations": [{"name": "test_tool"}]}],
+                "tool_choice": {"function_calling_config": {"mode": "AUTO"}},
+            },
+            logging_obj=Mock(),
+            custom_llm_provider="vertex_ai",
+            litellm_params={},
+            vertex_project="123",
+            vertex_location="us",
+            vertex_auth_header=None,
+        )
+        assert body["contents"] == [{"role": "user", "parts": [{"text": "Hello"}]}]
+        fields = {"tools", "toolConfig", "system_instruction"}
+        if cache_id is None:
+            assert "cachedContent" not in body
+            assert fields <= body.keys()
+        else:
+            assert body["cachedContent"] == cache_id
+            assert fields.isdisjoint(body)
