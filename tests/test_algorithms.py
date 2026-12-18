@@ -1,4 +1,5 @@
 import operator
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ from aviary.utils import MultipleChoiceQuestion
 from ldp.agent import SimpleAgent
 from ldp.alg import bulk_evaluate_consensus, compute_pass_at_k
 from ldp.alg.algorithms import measure_consensus_proportion
+from ldp.data_structures import Trajectory
 from ldp.utils import discounted_returns
 
 
@@ -150,6 +152,19 @@ async def test_consensus_evaluation() -> None:
             num_samples=10,  # Sampling with replacement is disallowed
             extract_answer_fn=operator.itemgetter(1),
         )
+
+
+@pytest.mark.asyncio
+async def test_consensus_preserves_boolean_answers() -> None:
+    trajectory = Trajectory(traj_id=uuid4().hex)
+    groups, accuracy = await bulk_evaluate_consensus(
+        [(trajectory.traj_id, trajectory.done)],
+        grouping_fn=operator.itemgetter(0),
+        extract_answer_fn=operator.itemgetter(1),
+        ideal_answer_fn=lambda _: trajectory.done,
+    )
+    assert groups == {trajectory.traj_id: [(trajectory.done, 1)]}
+    assert accuracy == 1.0
 
 
 @pytest.mark.parametrize(

@@ -246,7 +246,9 @@ async def evaluate_consensus(
     if isinstance(rand, random.Random):  # Built-in random sample without replacement
         sampled: Iterable[TData] = rand.sample(data, num_samples)
     else:  # NumPy random sample without replacement
-        sampled = rand.choice(data, num_samples, replace=False)  # type: ignore[arg-type]
+        # Sample indices so NumPy cannot coerce mixed records to a common dtype.
+        indices = rand.choice(len(data), num_samples, replace=False)
+        sampled = (data[int(i)] for i in indices)
 
     async def extract_answer(datum: TData) -> TAnswer:
         answer = extract_answer_fn(datum)
