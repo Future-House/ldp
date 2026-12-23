@@ -60,3 +60,20 @@ async def test_prioritized_buffer():
 
     # The odd timesteps should have priority because they have higher error
     assert all(t % 2 for t in batch["t"])
+
+
+@pytest.mark.asyncio
+async def test_prioritized_buffer_ranked():
+    async def zero_q_function() -> float:  # noqa: RUF029
+        return 0.0
+
+    buf = PrioritizedReplayBuffer(alpha=50, ranked=True, q_function=zero_q_function)
+    buf += [
+        {"input_args": (), "input_kwargs": {}, "discounted_return": ret, "t": t}
+        for t, ret in enumerate([0.1, -5.0, 0.2, 3.0, 0.3])
+    ]
+    buf.resize(1)
+    await buf.prepare_for_sampling()
+
+    # With a large alpha, only the sample of rank 1 (largest |TD error|) is drawn
+    assert next(buf.batched_iter(batch_size=1))["t"] == [1]
