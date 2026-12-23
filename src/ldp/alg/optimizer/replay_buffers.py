@@ -175,7 +175,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
                 ) from None
 
             if self.ranked:
-                ranks = np.argsort(abs_tde)
+                ranks = np.argsort(np.argsort(-abs_tde))
                 prio = 1 / (ranks + 1)
             else:
                 prio = abs_tde
