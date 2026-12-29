@@ -203,6 +203,96 @@ async def test_beam_search() -> None:
     )
 
 
+class BranchingEnv(Environment[str]):
+    """Deterministic env where 'finish' completes and 'stall' runs until truncation."""
+
+    def __init__(self) -> None:
+        self.state = "init"
+
+    async def reset(self) -> tuple[list[Message], list[Tool]]:
+        self.state = "init"
+        return [Message(content="start")], []
+
+    async def step(self, action: Message) -> tuple[list[Message], float, bool, bool]:
+        choice = cast("str", action.content)
+        self.state = choice
+        done = choice == "finish"
+        return [Message(content=choice)], 1.0 if done else 0.0, done, False
+
+    def export_frame(self) -> Frame:
+        return Frame(state=self.state)
+
+
+class BranchingAgent(Agent[None]):
+    """Emits a deterministic sequence of actions across beam samples."""
+
+    def __init__(self, actions: list[str]) -> None:
+        self._actions = iter(actions)
+        self._op = FxnOp[Message](lambda choice: Message(content=choice))
+
+    async def init_state(self, tools: list[Tool]) -> None:
+        return None
+
+    @compute_graph()
+    async def get_asv(
+        self, agent_state: None, obs: list[Message]
+    ) -> tuple[OpResult[Message], None, float]:
+        choice = next(self._actions)
+        action = await self._op(choice)
+        return action, None, 0.0
+
+
+@pytest.mark.asyncio
+async def test_beam_search_prefers_non_truncated_beam() -> None:
+    """BeamSearchRollout should prefer completed (non-truncated) beams over truncated ones."""
+    agent = BranchingAgent(["finish", "stall"])
+
+    async def score_traj(traj: Trajectory) -> float:  # noqa: RUF029
+        return 10.0 if traj.steps[-1].action.value.content == "finish" else 1.0
+
+    beam_search = BeamSearchRollout(
+        agent,
+        beam_width=2,
+        samples_per_beam=2,
+        env_clone_fn=adeepcopy,
+        agent_clone_fn=deepcopy,
+        scoring_fn=score_traj,
+        catch_agent_failures=False,
+        catch_env_failures=False,
+    )
+
+    (best_traj,) = await beam_search.sample_trajectories(
+        environments=[BranchingEnv()], max_steps=1
+    )
+    assert not best_traj.steps[-1].truncated
+    assert best_traj.steps[-1].done
+    assert best_traj.steps[-1].action.value.content == "finish"
+    assert best_traj.steps[-1].value == 10.0
+
+    # Among multiple completed beams, the highest-scoring one should win
+    agent_two_done = BranchingAgent(["finish", "finish"])
+    scores = iter([3.0, 9.0])
+
+    async def score_from_iter(_traj: Trajectory) -> float:  # noqa: RUF029
+        return next(scores)
+
+    beam_search_two_done = BeamSearchRollout(
+        agent_two_done,
+        beam_width=2,
+        samples_per_beam=2,
+        env_clone_fn=adeepcopy,
+        agent_clone_fn=deepcopy,
+        scoring_fn=score_from_iter,
+        catch_agent_failures=False,
+        catch_env_failures=False,
+    )
+    (best_done_traj,) = await beam_search_two_done.sample_trajectories(
+        environments=[BranchingEnv()], max_steps=1
+    )
+    assert not best_done_traj.steps[-1].truncated
+    assert best_done_traj.steps[-1].value == 9.0
+
+
 class DummyCallback(Callback):
     def __init__(self):
         # NOTE: don't use collections.defaultdict here because it can lead to
