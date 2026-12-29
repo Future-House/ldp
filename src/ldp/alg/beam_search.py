@@ -207,10 +207,14 @@ class BeamSearchRollout:
 
             await asyncio.gather(*[b.env.close() for b in beams])
 
-            self.traj_buffer[traj_id] = max(
-                done_beams,
-                key=lambda b: (b.traj.steps[-1].truncated, b.traj.steps[-1].value),
-            ).traj
+            if done_beams:
+                self.traj_buffer[traj_id] = max(
+                    done_beams,
+                    key=lambda b: (
+                        not b.traj.steps[-1].truncated,
+                        b.traj.steps[-1].value,
+                    ),
+                ).traj
 
     async def _clone_env(self, beam: Beam) -> Environment | None:
         try:
